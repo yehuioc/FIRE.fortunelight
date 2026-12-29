@@ -1,579 +1,398 @@
-"""财富自由指南针 · 账单导入器
-支持: 微信支付 XLSX + 工商银行 PDF/CSV + 支付宝 CSV
-默认仅预览；--apply 才写入。按原文件 SHA256 + 交易内容 + 同内容出现次数去重。
-用法: .venv/Scripts/python backend/import_bills.py
-"""
+"""官方账单解析与谨慎导入。解析只读；CLI 默认预览，--apply 才备份写入。"""
 from __future__ import annotations
 
-import io
 import argparse
+import csv
 import hashlib
+import io
 import json
-from contextlib import closing
+import re
 import sqlite3
-import sys
-from csv import DictReader
+import unicodedata
+from contextlib import closing
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Optional
 
-ROOT = Path(__file__).resolve().parent.parent
 try:
-    from .database import DB_PATH, db, init_db, backup_database, init_connection
+    from .database import DB_PATH, backup_database, db, init_connection, init_db
 except ImportError:
-    from database import DB_PATH, db, init_db, backup_database, init_connection
+    from database import DB_PATH, backup_database, db, init_connection, init_db
+
+ROOT = Path(__file__).resolve().parents[1]
 DB = DB_PATH
 IMPORTS = ROOT / "imports"
+CUTOFF_DATE = "0001-01-01"
+SOURCES = {"wechat", "alipay", "bank"}
 
-# ── 配置 ──
-CUTOFF_DATE = "0001-01-01"  # Only an explicit --since filters old records.
 
-# ── 微信 XLSX 列索引 (1-based)──
-WX_COL = {
-    "date": 1,       # 交易时间 (datetime)
-    "tx_type": 2,    # 交易类型
-    "counterparty": 3,  # 交易对方
-    "product": 4,    # 商品
-    "direction": 5,  # 收/支
-    "amount": 6,     # 金额(元)
-    "method": 7,     # 支付方式
-    "note": 11,      # 备注
+def clean(value) -> str:
+    text = str(value if value is not None else "").strip().strip("\ufeff").strip()
+    return text.lstrip("'\t").strip()
+
+
+def normalize_merchant(value) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", clean(value))).casefold()
+
+
+def order_hash(value) -> str | None:
+    if isinstance(value, float) or (isinstance(value, int) and abs(value) > 9_007_199_254_740_991):
+        raise ValueError("订单号被表格保存为可能丢失精度的数字，请重新导出文本订单号")
+    value = clean(value)
+    if not value or value in {"/", "-", "--", "无", "None"}:
+        return None
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _amount(value) -> int:
+    raw = clean(value).replace(",", "").replace("¥", "").replace("￥", "")
+    raw = re.sub(r"^([+-])\s+", r"\1", raw)
+    if not re.fullmatch(r"[+-]?\d+(?:\.\d{1,2})?", raw):
+        raise ValueError("金额必须为精确到分的数字")
+    try:
+        number = Decimal(raw) * 100
+        if not number.is_finite() or abs(number) > 9_007_199_254_740_991:
+            raise ValueError("金额超出支持范围")
+        return int(number)
+    except InvalidOperation as exc:
+        raise ValueError("金额无效") from exc
+
+
+def _when(value) -> tuple[str, str | None]:
+    if isinstance(value, datetime):
+        return value.date().isoformat(), value.isoformat(timespec="seconds")
+    if isinstance(value, date):
+        return value.isoformat(), None
+    raw = clean(value).replace("/", "-").replace("年", "-").replace("月", "-").replace("日", "")
+    raw = re.sub(r"\s+", " ", raw)
+    if re.fullmatch(r"\d{8}", raw):
+        raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(raw, fmt)
+            return parsed.date().isoformat(), parsed.isoformat(timespec="seconds") if "%S" in fmt else None
+        except ValueError:
+            continue
+    raise ValueError("日期或交易时间无效")
+
+
+ALIASES = {
+    "when": ("交易时间", "交易日期", "记账日期", "记账日", "日期", "入账日期", "入账日"),
+    "amount": ("金额(元)", "金额（元）", "金额", "交易金额", "交易金额(元)", "交易金额（元）", "发生额", "发生额(元)", "收支金额", "收入/支出金额", "收入/支出金额(元)", "收入/支出金额（元）"),
+    "direction": ("收/支", "收支", "收支类型", "借贷标志", "收/付款"),
+    "merchant": ("交易对方", "对方户名", "对方名称", "对方账户名称", "户名"),
+    "product": ("商品", "商品说明", "摘要", "说明", "用途", "交易摘要"),
+    "status": ("当前状态", "交易状态", "状态"),
+    "order": ("交易单号", "交易订单号", "交易流水号", "流水号", "业务流水号"),
+    "merchant_order": ("商户单号", "商户订单号"),
+    "method": ("支付方式", "收/付款方式", "付款方式"),
+    "category": ("交易类型", "交易分类"),
+    "note": ("备注",),
+    "debit": ("支出金额", "借方发生额", "借方发生额(元)", "借方金额"),
+    "credit": ("收入金额", "贷方发生额", "贷方发生额(元)", "贷方金额"),
 }
-WX_HEADER_ROW = 18   # 表头所在行 (1-based)
-WX_DATA_START = 19    # 第一条数据行
+
+
+def _header_key(value) -> str:
+    return re.sub(r"\s+", "", clean(value))
+
+
+def _mapping(header) -> dict:
+    found = {_header_key(value): i for i, value in enumerate(header)}
+    return {key: next((found[alias] for alias in aliases if alias in found), None) for key, aliases in ALIASES.items()}
+
+
+def _is_header(row) -> bool:
+    fields = _mapping(row)
+    return fields["when"] is not None and (fields["amount"] is not None or fields["debit"] is not None or fields["credit"] is not None)
+
+
+def _read_rows(path: Path) -> list:
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        raw = path.read_bytes()
+        for encoding in ("utf-8-sig", "gb18030"):
+            try:
+                content = raw.decode(encoding, errors="strict")
+            except UnicodeError:
+                continue
+            rows = list(csv.reader(io.StringIO(content)))
+            if any(_is_header(row) for row in rows):
+                return list(enumerate(rows, 1))
+        raise ValueError("CSV 编码或表头无法识别（支持 UTF-8/GB18030）")
+    if suffix == ".xlsx":
+        try:
+            import openpyxl
+        except ImportError as exc:
+            raise ValueError("读取 XLSX 需要安装 backend/requirements-import.txt") from exc
+        with path.open("rb") as stream:
+            workbook = openpyxl.load_workbook(stream, read_only=True, data_only=True)
+            try:
+                return list(enumerate(workbook.active.iter_rows(values_only=True), 1))
+            finally:
+                workbook.close()
+    if suffix == ".pdf":
+        try:
+            import fitz
+        except ImportError as exc:
+            raise ValueError("读取 PDF 需要安装 backend/requirements-import.txt") from exc
+        rows = []
+        with fitz.open(str(path)) as document:
+            for page_index, page in enumerate(document):
+                for table in page.find_tables().tables:
+                    for row_index, row in enumerate(table.extract()):
+                        rows.append((f"p{page_index + 1}:r{row_index + 1}", row))
+        if not rows:
+            raise ValueError("PDF 未识别到结构化表格；请使用原始 CSV，扫描件不能可靠对账")
+        return rows
+    raise ValueError("仅支持 CSV / XLSX / 结构化 PDF")
+
+
+def parse_bill(path: Path, source: str | None = None) -> dict:
+    """不写账本。保留订单哈希、秒级交易时间及不可解析行，避免静默缩小分母。"""
+    path = Path(path)
+    if source is not None and source not in SOURCES:
+        raise ValueError("账单来源须为 wechat、alipay 或 bank")
+    try:
+        raw_rows = _read_rows(path)
+    except (ValueError, OSError):
+        raise
+    except Exception as exc:
+        # Archive/XML/PDF libraries have distinct corruption exceptions. Keep them
+        # at the parser boundary so uploaded corrupt files cannot become HTTP 500.
+        raise ValueError(f"文件无法解析（{type(exc).__name__}），请重新导出原始账单") from exc
+    header_index = next((i for i, (_, row) in enumerate(raw_rows) if _is_header(row)), None)
+    if header_index is None:
+        raise ValueError("账单表头无法识别")
+    header = raw_rows[header_index][1]
+    fields = _mapping(header)
+    if source is None:
+        joined = " ".join(clean(v) for _, row in raw_rows[:header_index + 1] for v in row)
+        if "微信" in joined or "微信" in path.name or ("商品" in header and "交易单号" in header):
+            source = "wechat"
+        elif "支付宝" in joined or "alipay" in path.name.lower() or "交易订单号" in header:
+            source = "alipay"
+        else:
+            source = "bank"
+    result = {"file": path.name, "source": source, "records": [], "errors": [], "warnings": []}
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    occurrences = {}
+    order_values = {}
+    for row_number, row in raw_rows[header_index + 1:]:
+        if not any(clean(value) for value in row) or _is_header(row):
+            continue
+        first = clean(row[0]) if row else ""
+        if first.startswith(("---", "===", "共", "合计", "总计", "说明", "注：", "注:", "导出", "温馨提示", "收入：", "收入:", "支出：", "支出:", "不计收支：", "不计收支:")):
+            continue
+        def get(key):
+            index = fields[key]
+            return row[index] if index is not None and index < len(row) else ""
+        try:
+            occurred_on, occurred_at = _when(get("when"))
+            amount_value = get("amount")
+            direction = clean(get("direction"))
+            if not clean(amount_value) and (fields["debit"] is not None or fields["credit"] is not None):
+                debit = abs(_amount(get("debit"))) if clean(get("debit")) not in {"", "-", "/"} else 0
+                credit = abs(_amount(get("credit"))) if clean(get("credit")) not in {"", "-", "/"} else 0
+                if bool(debit) == bool(credit):
+                    raise ValueError("收入与支出金额无法唯一判断")
+                signed = -debit if debit else credit
+            else:
+                signed = _amount(amount_value)
+            amount = abs(signed)
+            if amount == 0:
+                raise ValueError("零金额行不用于验收，请核对原账单")
+            category, state = clean(get("category")), clean(get("status"))
+            product = clean(get("product"))
+            if "支出" in direction or direction in {"支", "借", "借方"}:
+                kind = "expense"
+            elif "收入" in direction or direction in {"收", "贷", "贷方"}:
+                kind = "income"
+            elif "不计" in direction or "中性" in direction:
+                kind = "transfer"
+            elif source == "bank" and (signed < 0 or clean(amount_value).startswith("+") or fields["debit"] is not None or fields["credit"] is not None):
+                kind = "expense" if signed < 0 else "income"
+            else:
+                raise ValueError("无法判断收支方向；银行无符号金额须有收支或借贷列")
+            if source == "bank" and ((signed < 0 and kind == "income") or (clean(amount_value).startswith("+") and kind == "expense")):
+                raise ValueError("银行金额符号与收支方向冲突")
+            reason = ""
+            if state and not any(word in state for word in ("成功", "完成", "已支付", "已收款", "已收钱", "已转账", "已到账", "已扣款", "入账", "退款", "失败", "关闭", "取消", "未支付", "待支付", "待收款", "处理中", "进行中")):
+                raise ValueError("无法判断交易状态是否完成，请核对该行原始状态")
+            if any(word in state for word in ("失败", "已关闭", "已取消", "未支付", "待支付", "待收款", "处理中", "进行中")):
+                kind, reason = "excluded", "账单标注未成功支付"
+            elif "退款" in category or (kind != "expense" and "退款" in product):
+                kind, reason = "refund", "退款另列，不作为新消费或新增收入"
+            elif kind == "transfer":
+                reason = "不计收支或内部资金移动，非消费样本"
+            elif any(word in category + (product if source == "bank" else "") for word in ("转账", "红包", "提现", "充值", "还款", "理财", "基金", "证券")):
+                kind, reason = "transfer", "资金移动或理财，非消费样本"
+            merchant = clean(get("merchant"))
+            note = " | ".join(dict.fromkeys(value for value in (merchant, product, clean(get("note"))) if value and value not in {"/", "-"}))
+            order = order_hash(get("order"))
+            if order:
+                identity = (kind, occurred_on, amount)
+                if order in order_values and order_values[order] != identity:
+                    raise ValueError("同一订单存在冲突的收支、日期或金额")
+                order_values[order] = identity
+            signature = json.dumps([occurred_on, occurred_at, kind, amount, merchant, note], ensure_ascii=False)
+            occurrences[signature] = occurrences.get(signature, 0) + 1
+            key = f"bill:{source}:{order}" if order else "bill:" + hashlib.sha256(f"{digest}:{signature}:{occurrences[signature]}".encode()).hexdigest()
+            result["records"].append({"id": f"{digest[:16]}:{row_number}", "source": source, "file": path.name,
+                "row": row_number, "occurred_on": occurred_on, "occurred_at": occurred_at,
+                "kind": kind, "amount_cents": amount, "merchant": merchant, "order_hash": order,
+                "merchant_order_hash": order_hash(get("merchant_order")), "method": clean(get("method")),
+                "note": note[:500], "entry_key": key, "reason": reason})
+        except (ValueError, TypeError) as exc:
+            result["errors"].append({"file": path.name, "row": row_number, "reason": str(exc)})
+    if not result["records"] and not result["errors"]:
+        result["warnings"].append("账单没有可读取的交易行")
+    return result
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     init_connection(conn)
 
 
-def parse_wx_date(val) -> Optional[str]:
-    """datetime → 'YYYY-MM-DD'"""
-    if isinstance(val, datetime):
-        return val.strftime("%Y-%m-%d")
-    if isinstance(val, date):
-        return val.isoformat()
-    if val is None:
-        return None
-    s = str(val).strip()[:10]
-    if len(s) == 10 and s[4] == "-":
-        return s
-    return None
-
-
-def parse_wx_amount(val) -> Optional[float]:
-    if val is None:
-        return None
-    try:
-        return round(float(str(val).replace(chr(165), "").replace(",", "").strip()), 2)
-    except (ValueError, TypeError):
-        return None
-
-
-def build_note(tx_type: str, counterparty: str, product: str, raw_note: str, method: str) -> str:
-    parts = []
-    # 交易对方
-    cp = str(counterparty).strip() if counterparty else ""
-    if cp and cp not in ("/", ""):
-        parts.append(cp)
-    # 商品描述
-    prod = str(product).strip() if product else ""
-    if prod and prod not in ("/", ""):
-        if prod.startswith("转账备注:"):
-            parts.append(prod.replace("转账备注:", "备注:"))
-        elif prod.startswith("收款方备注:"):
-            parts.append(prod.replace("收款方备注:", "备注:"))
-        elif prod != cp:  # 避免重复
-            parts.append(prod)
-    # 微信备注
-    rn = str(raw_note).strip() if raw_note else ""
-    if rn and rn not in ("/", ""):
-        parts.append(f"[{rn}]")
-    # 支付方式标注（银行卡交易会与银行流水重叠）
-    method_str = str(method).strip() if method else ""
-    if method_str and "银行卡" in method_str:
-        parts.append("[银行卡]")
-    return " | ".join(parts) if parts else ""
-
-
-def import_wechat_xlsx(xlsx_path: Path, conn: sqlite3.Connection) -> dict:
-    """导入微信支付 XLSX，返回统计"""
-    import openpyxl
-    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
-    ws = wb.active
-
-    total = 0
-    skipped_cutoff = 0
-    skipped_parse = 0
-    inserted = 0
-    duped = 0
-    income_amt = 0.0
-    expense_amt = 0.0
-
-    for r in range(WX_DATA_START, ws.max_row + 1):
-        date_val = ws.cell(r, WX_COL["date"]).value
-        direction = str(ws.cell(r, WX_COL["direction"]).value or "")
-        amount_val = ws.cell(r, WX_COL["amount"]).value
-
-        if date_val is None or "合计" in str(date_val) or "总计" in str(date_val):
-            continue
-        if "收入" not in direction and "支出" not in direction:
-            continue
-
-        total += 1
-        occurred = parse_wx_date(date_val)
-        amount = parse_wx_amount(amount_val)
-
-        if not occurred or amount is None:
-            skipped_parse += 1
-            continue
-        if occurred < CUTOFF_DATE:
-            skipped_cutoff += 1
-            continue
-
-        tx_type = "income" if "收入" in direction else "expense"
-        note = build_note(
-            tx_type=str(ws.cell(r, WX_COL["tx_type"]).value or ""),
-            counterparty=str(ws.cell(r, WX_COL["counterparty"]).value or ""),
-            product=str(ws.cell(r, WX_COL["product"]).value or ""),
-            raw_note=str(ws.cell(r, WX_COL["note"]).value or ""),
-            method=str(ws.cell(r, WX_COL["method"]).value or ""),
-        )
-
-        try:
-            now = datetime.now().isoformat()
-            conn.execute(
-                "INSERT OR IGNORE INTO transactions (occurred_on, type, amount, note, created_at) VALUES (?,?,?,?,?)",
-                (occurred, tx_type, amount, note[:500], now),
-            )
-            if conn.execute("SELECT changes()").fetchone()[0] > 0:
-                inserted += 1
-                if tx_type == "income":
-                    income_amt += amount
-                else:
-                    expense_amt += amount
-            else:
-                duped += 1
-        except Exception as e:
-            print(f"  [WARN] row {r}: {e}", file=sys.stderr)
-            skipped_parse += 1
-
-    conn.commit()
-    wb.close()
-    return {
-        "total": total, "inserted": inserted, "duped": duped,
-        "skipped_cutoff": skipped_cutoff, "skipped_parse": skipped_parse,
-        "income_amt": income_amt, "expense_amt": expense_amt,
-    }
-
-
-def _clean_amount(raw: str) -> Optional[float]:
-    """从 ICBC PDF 金额列提取数字：删掉所有非数字字符后保留 +/- 号和数值"""
-    import re
-    # 先取最后一段含数字的行（PDF 布局把垃圾字符堆在前面）
-    parts = [p for p in raw.replace("\n", " ").split() if p]
-    for p in reversed(parts):
-        m = re.search(r"([+\-])\s*(\d+\.?\d*)", p)
-        if m:
-            sign = -1 if m.group(1) == "-" else 1
-            val = float(m.group(2))
-            return round(sign * val, 2)
-    return None
-
-
-def _clean_cell(val: str) -> str:
-    """清理 ICBC 表格单元格中的 PDF 垃圾字符"""
-    import re
-    # 保留中英文、数字、常见符号，去掉单字母/数字碎片
-    val = val.replace("\n", " ").strip()
-    # 删除孤立的字母+数字标记（如 "D", "2012", "A", "6\n1" 等 PDF 水印）
-    val = re.sub(r"\b[A-F0-9]{1,2}\b", "", val)
-    val = re.sub(r"\s{2,}", " ", val)
-    return val.strip()
-
-
-def _clean_note(raw: str) -> str:
-    """清理摘要/对方名称用于备注"""
-    import re
-    raw = raw.replace("\n", "").replace(" ", "")
-    # 去掉明显的垃圾片段
-    raw = re.sub(r"[:\-]?\d{1,2}", "", raw)
-    return raw[:80]
-
-
-def import_icbc_pdf(pdf_path: Path, conn: sqlite3.Connection) -> dict:
-    """导入工商银行 PDF 历史明细"""
-    import re
-    try:
-        import fitz
-    except ImportError:
-        print("  [SKIP] pymupdf 未安装，无法解析 PDF", file=sys.stderr)
-        return {"total": 0, "inserted": 0, "duped": 0, "skipped_cutoff": 0, "skipped_parse": 0, "income_amt": 0.0, "expense_amt": 0.0}
-
-    stats = {"total": 0, "inserted": 0, "duped": 0, "skipped_cutoff": 0, "skipped_parse": 0, "income_amt": 0.0, "expense_amt": 0.0}
-
-    doc = fitz.open(str(pdf_path))
-    for page in doc:
-        tabs = page.find_tables()
-        if not tabs:
-            continue
-        for t in tabs:
-            data = t.extract()
-            if not data or len(data) < 2:
-                continue
-            # 找表头行确认列含义
-            header = data[0]
-            if not any("日期" in str(h) for h in header):
-                continue
-
-            for row in data[1:]:
-                if len(row) < 13:
-                    continue
-
-                # Col 1: 交易日期 (YYYY-MM-DD\nHH:MM:SS)
-                date_raw = str(row[0] or "").strip().split("\n")[0]
-                if len(date_raw) < 10 or date_raw[4] != "-":
-                    continue
-                occurred = date_raw[:10]
-                if occurred < CUTOFF_DATE:
-                    stats["skipped_cutoff"] += 1
-                    continue
-
-                stats["total"] += 1
-
-                # Col 9: 收入/支出金额 (e.g., "+500.00", "-48.79")
-                amount = _clean_amount(str(row[8] or ""))
-                if amount is None:
-                    stats["skipped_parse"] += 1
-                    continue
-
-                tx_type = "income" if amount > 0 else "expense"
-                abs_amount = round(abs(amount), 2)
-
-                # 摘要 (Col 7) + 对方名称 (Col 11)
-                summary = _clean_note(str(row[6] or ""))
-                counterparty = _clean_note(str(row[10] or ""))
-
-                note_parts = []
-                if summary and summary not in ("", "/"):
-                    note_parts.append(summary)
-                if counterparty and counterparty not in ("", "/"):
-                    note_parts.append(counterparty)
-                note = " | ".join(note_parts)[:200]
-                if not note:
-                    note = "银行交易"
-
-                # 去重提示：标记银行卡来源
-                note = "[银行] " + note
-
-                try:
-                    now = datetime.now().isoformat()
-                    conn.execute(
-                        "INSERT OR IGNORE INTO transactions (occurred_on, type, amount, note, created_at) VALUES (?,?,?,?,?)",
-                        (occurred, tx_type, abs_amount, note[:500], now),
-                    )
-                    if conn.execute("SELECT changes()").fetchone()[0] > 0:
-                        stats["inserted"] += 1
-                        if tx_type == "income":
-                            stats["income_amt"] += abs_amount
-                        else:
-                            stats["expense_amt"] += abs_amount
-                    else:
-                        stats["duped"] += 1
-                except Exception as e:
-                    print(f"  [WARN] {occurred}: {e}", file=sys.stderr)
-                    stats["skipped_parse"] += 1
-
-    conn.commit()
-    doc.close()
-    return stats
-
-
-def import_icbc_csv(csv_path: Path, conn: sqlite3.Connection) -> dict:
-    """导入工商银行 CSV（备用——当用户能导出 CSV 格式时使用）"""
-    stats = {"total": 0, "inserted": 0, "duped": 0, "skipped_cutoff": 0, "skipped_parse": 0, "income_amt": 0.0, "expense_amt": 0.0}
-
-    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
-        reader = DictReader(f)
-        cols = reader.fieldnames or []
-        date_col = next((c for c in cols if "日期" in c or "交易" in c), None)
-        amount_col = next((c for c in cols if "金额" in c), None)
-        desc_col = next((c for c in cols if "摘要" in c or "说明" in c or "用途" in c), None)
-        counterparty_col = next((c for c in cols if "对方" in c or "户名" in c), None)
-
-        if not date_col or not amount_col:
-            print(f"  [SKIP] CSV 列名无法识别: {cols}", file=sys.stderr)
-            return stats
-
-        for row in reader:
-            stats["total"] += 1
-            occurred = str(row.get(date_col, "")).strip()[:10]
-            if len(occurred) != 10:
-                stats["skipped_parse"] += 1
-                continue
-            if occurred < CUTOFF_DATE:
-                stats["skipped_cutoff"] += 1
-                continue
-
-            amount_str = str(row.get(amount_col, "0")).replace(",", "").replace(chr(165), "").strip()
-            amount = _clean_amount(amount_str)
-            if amount is None:
-                stats["skipped_parse"] += 1
-                continue
-
-            tx_type = "income" if amount > 0 else "expense"
-            abs_amount = round(abs(amount), 2)
-            desc = str(row.get(desc_col, "")) if desc_col else ""
-            counterparty = str(row.get(counterparty_col, "")) if counterparty_col else ""
-            note_parts = [p for p in [desc.strip(), counterparty.strip()] if p and p != "/"]
-            note = ("[银行] " + " | ".join(note_parts))[:200]
-
-            now = datetime.now().isoformat()
-            conn.execute(
-                "INSERT OR IGNORE INTO transactions (occurred_on, type, amount, note, created_at) VALUES (?,?,?,?,?)",
-                (occurred, tx_type, abs_amount, note, now),
-            )
-            if conn.execute("SELECT changes()").fetchone()[0] > 0:
-                stats["inserted"] += 1
-                if tx_type == "income":
-                    stats["income_amt"] += abs_amount
-                else:
-                    stats["expense_amt"] += abs_amount
-            else:
-                stats["duped"] += 1
-
-    conn.commit()
-    return stats
-
-
-def import_alipay_csv(csv_path: Path, conn: sqlite3.Connection) -> dict:
-    """导入支付宝 CSV 账单
-    格式: 前22行元数据 + 第23行分隔线 + 第24行表头 + 数据行
-    列: 交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商户订单号,备注
-    """
-    import re
-    stats = {"total": 0, "inserted": 0, "duped": 0, "skipped_cutoff": 0, "skipped_parse": 0, "income_amt": 0.0, "expense_amt": 0.0}
-
-    # 尝试多种编码读取
-    lines = None
-    for enc in ["gbk", "gb2312", "gb18030", "utf-8-sig", "utf-8"]:
-        try:
-            with open(csv_path, "r", encoding=enc, errors="strict") as f:
-                raw_lines = f.readlines()
-            # 验证：表头行应含中文关键词
-            for line in raw_lines:
-                if "交易时间" in line and "交易对方" in line:
-                    lines = raw_lines
-                    break
-            if lines:
-                break
-        except (UnicodeDecodeError, Exception):
-            continue
-
-    if lines is None:
-        print(f"  [SKIP] 支付宝 CSV 编码无法识别", file=sys.stderr)
-        return stats
-
-    # 找表头行索引
-    header_idx = None
-    for i, line in enumerate(lines):
-        if "交易时间" in line and "交易对方" in line:
-            header_idx = i
-            break
-
-    if header_idx is None:
-        print(f"  [SKIP] 支付宝 CSV 格式无法识别", file=sys.stderr)
-        return stats
-
-    # 用 StringIO 喂给 DictReader
-    reader = DictReader(io.StringIO("".join(lines[header_idx:])), skipinitialspace=True)
-
-    for row in reader:
-        stats["total"] += 1
-
-        # 交易时间: YYYY-MM-DD HH:MM:SS
-        date_raw = (row.get("交易时间") or "").strip()
-        if len(date_raw) < 10:
-            stats["skipped_parse"] += 1
-            continue
-        occurred = date_raw[:10]
-        if occurred < CUTOFF_DATE:
+def _import_compat(path: Path, conn: sqlite3.Connection, source: str) -> dict:
+    """Legacy parser entry points retain their stats shape, using the one parser."""
+    parsed = parse_bill(path, source)
+    stats = {"total": len(parsed["records"]) + len(parsed["errors"]), "inserted": 0, "duped": 0,
+             "skipped_cutoff": 0, "skipped_parse": len(parsed["errors"]), "income_amt": 0.0, "expense_amt": 0.0}
+    selected = [item for item in parsed["records"] if item["occurred_on"] >= CUTOFF_DATE]
+    preview = import_preview(conn, selected)
+    if parsed["errors"] or preview["blocked"]:
+        raise ValueError("账单存在解析错误或疑似重复，未写入，请先只读对账")
+    for item in parsed["records"]:
+        if item["occurred_on"] < CUTOFF_DATE:
             stats["skipped_cutoff"] += 1
             continue
-
-        # 收/支: 支出 / 收入 / 不计收支
-        direction = (row.get("收/支") or "").strip()
-        if "不计" in direction:
-            stats["skipped_parse"] += 1  # 内部转账，不算收支
+        if item["kind"] not in {"income", "expense"}:
+            stats["skipped_parse"] += 1
             continue
-
-        if "收入" in direction:
-            tx_type = "income"
-        elif "支出" in direction:
-            tx_type = "expense"
+        cursor = conn.execute("""INSERT OR IGNORE INTO transactions
+            (occurred_on,type,amount,amount_cents,note,created_at,entry_key) VALUES(?,?,?,?,?,?,?)""",
+            (item["occurred_on"], item["kind"], item["amount_cents"] / 100, item["amount_cents"],
+             item["note"], datetime.now().isoformat(), item["entry_key"]))
+        if cursor.rowcount:
+            stats["inserted"] += 1
+            stats["income_amt" if item["kind"] == "income" else "expense_amt"] += item["amount_cents"] / 100
         else:
-            stats["skipped_parse"] += 1
-            continue
-
-        # 金额
-        amount_raw = (row.get("金额") or "0").strip().replace(",", "").replace(chr(165), "")
-        try:
-            amount = round(float(amount_raw), 2)
-        except ValueError:
-            stats["skipped_parse"] += 1
-            continue
-
-        if amount <= 0:
-            stats["skipped_parse"] += 1  # 0元交易跳过
-            continue
-
-        # 备注: 交易分类 + 交易对方 + 商品说明
-        category = (row.get("交易分类") or "").strip()
-        counterparty = (row.get("交易对方") or "").strip()
-        product = (row.get("商品说明") or "").strip()
-        method = (row.get("收/付款方式") or "").strip()
-
-        note_parts = []
-        if category and category not in ("/", ""):
-            note_parts.append(category)
-        if counterparty and counterparty not in ("/", ""):
-            note_parts.append(counterparty)
-        if product and product not in ("/", "") and product not in note_parts:
-            note_parts.append(product[:60])
-        note = "[支付宝] " + " | ".join(note_parts)[:200]
-
-        try:
-            now = datetime.now().isoformat()
-            conn.execute(
-                "INSERT OR IGNORE INTO transactions (occurred_on, type, amount, note, created_at) VALUES (?,?,?,?,?)",
-                (occurred, tx_type, amount, note, now),
-            )
-            if conn.execute("SELECT changes()").fetchone()[0] > 0:
-                stats["inserted"] += 1
-                if tx_type == "income":
-                    stats["income_amt"] += amount
-                else:
-                    stats["expense_amt"] += amount
-            else:
-                stats["duped"] += 1
-        except Exception as e:
-            print(f"  [WARN] {occurred}: {e}", file=sys.stderr)
-            stats["skipped_parse"] += 1
-
+            stats["duped"] += 1
     conn.commit()
     return stats
 
 
-def write_imported_md(batch_dir: Path, wx_stats: dict, icbc_stats: dict) -> None:
-    lines = [
-        f"# 导入结果",
-        f"",
-        f"- 导入时间: {datetime.now().isoformat()}",
-        f"- 截止日期: {CUTOFF_DATE}（此日期之前的记录已跳过）",
-        f"",
-    ]
-    if wx_stats:
-        lines += [
-            f"## 微信支付",
-            f"",
-            f"| 指标 | 数值 |",
-            f"|------|------|",
-            f"| 扫描总数 | {wx_stats['total']} |",
-            f"| 成功导入 | {wx_stats['inserted']} |",
-            f"| 去重跳过 | {wx_stats['duped']} |",
-            f"| 日期过滤 | {wx_stats['skipped_cutoff']} |",
-            f"| 解析失败 | {wx_stats['skipped_parse']} |",
-            f"| 收入金额 | ¥{wx_stats['income_amt']:,.2f} |",
-            f"| 支出金额 | ¥{wx_stats['expense_amt']:,.2f} |",
-            f"",
-        ]
-    if icbc_stats:
-        lines += [
-            f"## 工商银行",
-            f"",
-            f"| 指标 | 数值 |",
-            f"|------|------|",
-            f"| 扫描总数 | {icbc_stats['total']} |",
-            f"| 成功导入 | {icbc_stats['inserted']} |",
-            f"| 去重跳过 | {icbc_stats['duped']} |",
-            f"| 日期过滤 | {icbc_stats['skipped_cutoff']} |",
-            f"| 解析失败 | {icbc_stats['skipped_parse']} |",
-            f"",
-        ]
-    md_path = batch_dir / "_imported.md"
-    md_path.write_text("\n".join(lines), encoding="utf-8")
+def import_wechat_xlsx(path, conn):
+    return _import_compat(path, conn, "wechat")
+
+
+def import_alipay_csv(path, conn):
+    return _import_compat(path, conn, "alipay")
+
+
+def import_icbc_csv(path, conn):
+    return _import_compat(path, conn, "bank")
+
+
+def import_icbc_pdf(path, conn):
+    return _import_compat(path, conn, "bank")
+
+
+def import_preview(conn: sqlite3.Connection, records: list[dict]) -> dict:
+    """No writes. A date/amount collision is blocked, never silently called a duplicate."""
+    cursor = conn.execute("SELECT * FROM transactions")
+    columns = [column[0] for column in cursor.description]
+    existing = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    phone_orders = {}
+    receipt_columns = {row[1] for row in conn.execute("PRAGMA table_info(phone_receipts)")}
+    if {"source", "order_hash"} <= receipt_columns:
+        phone_orders = {f"phone:{row[0]}": (row[1], row[2]) for row in conn.execute("SELECT id,source,order_hash FROM phone_receipts WHERE order_hash IS NOT NULL")}
+    def distinct_order(item, old):
+        if not item.get("order_hash"):
+            return False
+        source, old_order = old.get("source"), old.get("order_hash")
+        key = old.get("entry_key") or ""
+        if key.startswith(f"bill:{item['source']}:"):
+            source, old_order = item["source"], key.rsplit(":", 1)[-1]
+        elif key in phone_orders:
+            source, old_order = phone_orders[key]
+        return source == item["source"] and bool(old_order) and old_order != item["order_hash"]
+    seen_keys = {item.get("entry_key") for item in existing if item.get("entry_key")}
+    seen_in_batch = set()
+    new, blocked, already = [], [], []
+    for item in records:
+        if item["kind"] not in {"expense", "income"}:
+            continue
+        key = item["entry_key"]
+        if key in seen_keys or key in seen_in_batch:
+            already.append(item)
+            continue
+        collisions = [old for old in existing if old["occurred_on"] == item["occurred_on"]
+                      and old["type"] == item["kind"] and old["amount_cents"] == item["amount_cents"] and not distinct_order(item, old)]
+        cross_file = [old for old in new + blocked if old["id"] != item["id"]
+                      and old["id"].split(":", 1)[0] != item["id"].split(":", 1)[0] and old["occurred_on"] == item["occurred_on"]
+                      and old["kind"] == item["kind"] and old["amount_cents"] == item["amount_cents"] and not distinct_order(item, old)]
+        if collisions or cross_file:
+            blocked.append({**item, "reason": "与已入账或其他账单同日同额，须先确认是否同一消费；本次整批不写入"})
+        else:
+            new.append(item)
+        seen_in_batch.add(key)
+    return {"new": new, "blocked": blocked, "already": already}
 
 
 def main() -> None:
-    global CUTOFF_DATE
-    parser = argparse.ArgumentParser(description="账单先预览；确认只有真实自由事件后，使用 --apply 写入。")
-    parser.add_argument("paths", nargs="*", type=Path, help="微信 XLSX、支付宝 CSV、银行 CSV/PDF")
-    parser.add_argument("--since", help="只导入这个日期起的记录；默认不截断历史")
-    parser.add_argument("--apply", action="store_true", help="自动备份当前库后，写入预览的记录")
+    parser = argparse.ArgumentParser(description="官方账单先预览；手机和跨文件疑似重复会阻止整批写入。")
+    parser.add_argument("paths", nargs="*", type=Path)
+    parser.add_argument("--source", choices=sorted(SOURCES), help="明确指定所有输入的来源；不指定时根据表头判断")
+    parser.add_argument("--since")
+    parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
-    if args.since:
-        CUTOFF_DATE = date.fromisoformat(args.since).isoformat()
-    files = args.paths or sorted(p for p in IMPORTS.rglob("*") if p.is_file() and p.suffix.lower() in (".xlsx", ".csv", ".pdf"))
+    since = date.fromisoformat(args.since).isoformat() if args.since else "0001-01-01"
+    files = args.paths or sorted(p for p in IMPORTS.rglob("*") if p.is_file() and p.suffix.lower() in {".xlsx", ".csv", ".pdf"})
     if not files:
         parser.error("未找到支持的账单，请传入文件路径或放入 imports/。")
     parsed = []
-    for source in files:
-        source = source.resolve()
-        if not source.is_file():
-            parser.error(f"文件不存在：{source}")
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
-        memory = sqlite3.connect(":memory:")
-        memory.row_factory = sqlite3.Row
-        ensure_schema(memory)
-        suffix = source.suffix.lower()
-        if suffix == ".xlsx": result = import_wechat_xlsx(source, memory)
-        elif suffix == ".pdf": result = import_icbc_pdf(source, memory)
-        elif suffix == ".csv" and ("支付宝" in source.name or "alipay" in source.name.lower()): result = import_alipay_csv(source, memory)
-        elif suffix == ".csv": result = import_icbc_csv(source, memory)
-        else: parser.error("仅支持 .xlsx / .csv / .pdf")
-        records = memory.execute("SELECT * FROM transactions ORDER BY id").fetchall()
-        signatures = {}
-        for row in records:
-            item = dict(row)
-            date.fromisoformat(item["occurred_on"])
-            if item["amount_cents"] <= 0:
-                raise ValueError("发现非正金额，停止整个导入")
-            signature = json.dumps([item["occurred_on"], item["type"], item["amount_cents"], item["note"]], ensure_ascii=False)
-            signatures[signature] = signatures.get(signature, 0) + 1
-            # Preserve repeated identical events; changing --since never shifts other keys.
-            item["entry_key"] = "bill:" + hashlib.sha256(f"{digest}:{signature}:{signatures[signature]}".encode()).hexdigest()
-            parsed.append(item)
-        memory.close()
-        print(json.dumps({"file": source.name, **result}, ensure_ascii=False))
-    existing = set()
-    if DB.exists():
-        with closing(sqlite3.connect(DB)) as current:
-            columns = {row[1] for row in current.execute("PRAGMA table_info(transactions)")}
-            if "entry_key" in columns:
-                existing = {row[0] for row in current.execute("SELECT entry_key FROM transactions WHERE entry_key IS NOT NULL")}
-    seen = set(existing)
-    new = []
-    for item in parsed:
-        if item["entry_key"] not in seen:
-            new.append(item)
-            seen.add(item["entry_key"])
-    print(json.dumps({"preview_rows":len(parsed), "new_rows":len(new), "already_imported":len(parsed)-len(new),
-                      "income":sum(x["amount_cents"] for x in new if x["type"]=="income")/100,
-                      "expense":sum(x["amount_cents"] for x in new if x["type"]=="expense")/100},ensure_ascii=False))
-    for row in new[:20]:
-        print(f"  {row['occurred_on']} {row['type']} {row['amount']:.2f} {row['note']}")
+    errors = []
+    for path in files:
+        try:
+            result = parse_bill(path, args.source)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        parsed.extend(item for item in result["records"] if item["occurred_on"] >= since)
+        errors.extend(result["errors"])
+        print(json.dumps({"file": path.name, "records": len(result["records"]), "errors": result["errors"]}, ensure_ascii=False))
+    if DB.is_file():
+        with closing(sqlite3.connect(f"{DB.as_uri()}?mode=ro", uri=True)) as conn:
+            preview = import_preview(conn, parsed)
+    else:
+        with closing(sqlite3.connect(":memory:")) as conn:
+            ensure_schema(conn)
+            preview = import_preview(conn, parsed)
+    print(json.dumps({"preview_rows": len(parsed), "new_rows": len(preview["new"]), "already_imported": len(preview["already"]),
+                      "blocked_rows": len(preview["blocked"]), "parse_errors": len(errors),
+                      "income": sum(x["amount_cents"] for x in preview["new"] if x["kind"] == "income") / 100,
+                      "expense": sum(x["amount_cents"] for x in preview["new"] if x["kind"] == "expense") / 100}, ensure_ascii=False))
     if not args.apply:
-        print("仅预览，未修改本地账本。确认账户互转、退款、重复渠道等语义后，再加 --apply。")
+        print("仅预览，未修改账本。疑似重复、解析错误及资金移动需先核对。")
+        return
+    if errors or preview["blocked"]:
+        parser.exit(2, "安全停止：存在无法解析或疑似重复的账单，整批未写入。请先使用只读对账。\n")
+    if not preview["new"]:
+        print("没有新增记录，账本未改变。")
         return
     init_db(DB)
     backup = backup_database(DB, "before-bill-import")
     with db(DB) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        for item in new:
+        final = import_preview(conn, parsed)
+        if final["blocked"]:
+            raise ValueError("预览后账本改变，存在疑似重复，整批回滚")
+        for item in final["new"]:
             conn.execute("""INSERT OR IGNORE INTO transactions
-                (occurred_on,type,amount,amount_cents,note,created_at,entry_key)
-                VALUES(?,?,?,?,?,?,?)""",
-                (item["occurred_on"],item["type"],item["amount"],item["amount_cents"],item["note"],item["created_at"],item["entry_key"]))
+                (occurred_on,type,amount,amount_cents,note,created_at,entry_key) VALUES(?,?,?,?,?,?,?)""",
+                (item["occurred_on"], item["kind"], item["amount_cents"] / 100, item["amount_cents"],
+                 item["note"], datetime.now().isoformat(), item["entry_key"]))
     print(f"写入完成，恢复备份：{backup}")
 
 

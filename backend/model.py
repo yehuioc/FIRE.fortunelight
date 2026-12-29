@@ -103,6 +103,11 @@ def compute(settings: dict | None, transactions: list[dict], today: date | None 
         if not opening:
             dates.append(when)
     first, last = (min(dates), max(dates)) if dates else (None, None)
+    return from_totals(s, today, birth, totals, first, last, excluded)
+
+
+def from_totals(s, today, birth, totals, first, last, excluded):
+    """One calculation for in-memory previews and SQLite summaries."""
     days = s["tracking_days_override"] or ((today - first).days + 1 if first else 0)
     net = totals["income"] - totals["expense"]
     cost = Fraction(cents(s["manual_daily_expense"]), 1) if s["expense_mode"] == "manual" else Fraction(totals["expense"], days or 1)
@@ -132,7 +137,6 @@ def compute(settings: dict | None, transactions: list[dict], today: date | None 
         "asset_lit": asset_lit, "income_lit": income_lit, "lit_count": asset_lit + income_lit,
         "future_cells": future, "past_cells": past if s["show_past"] else 0,
         "total_cells": future + (past if s["show_past"] else 0),
-        "tracked_past_cells": min(past, max(0, (today - first).days)) if first and s["show_past"] else 0,
         "show_past": s["show_past"], "use_initial_assets": s["use_initial_assets"],
         "initial_assets": assets / 100, "overflow": max(0, freedom - future),
         "first_record": first.isoformat() if first else None, "last_record": last.isoformat() if last else None,
@@ -141,11 +145,27 @@ def compute(settings: dict | None, transactions: list[dict], today: date | None 
     }
 
 
-def feedback(before: dict, after: dict, *, correction=False) -> dict:
+def mobile_basis(stats, settings, today):
+    """Optional paired-device estimate in day units, never send individual accounts."""
+    if not stats["cost_ready"]:
+        return None
+    ledger = stats["expense_mode"] == "ledger"
+    days = stats["tracking_days"] or 1
+    cost = int(stats["total_expense_cents"]) / days if ledger else cents(settings["manual_daily_expense"])
+    if cost <= 0:
+        return None
+    return {"as_of": today.isoformat(), "daily_cost_cents": cost,
+            "net_days": int(stats["net_savings_cents"]) / cost,
+            "asset_days": stats["initial_assets"] * 100 / cost,
+            "tracking_days": days if ledger else 0,
+            "rolling": bool(ledger and not settings["tracking_days_override"])}
+
+
+def feedback(before: dict, after: dict, *, correction=False, movement=None) -> dict:
     delta = after["lit_count"] - before["lit_count"]
     exact_delta = after["freedom_days_exact"] - before["freedom_days_exact"]
     recalibrated = correction or (after["expense_mode"] == "ledger" and (
-        not before["cost_ready"] or before["first_record"] != after["first_record"]))
+        not before["cost_ready"] or not after["cost_ready"] or before["first_record"] != after["first_record"]))
     animation = "none" if recalibrated else "light_up" if delta > 0 else "extinguish" if delta < 0 else "none"
     if recalibrated:
         title, detail = "估计口径已重算", "这次建立或修正了计算基准，方格已更新；变化不全部来自这一笔财富。"
@@ -154,16 +174,34 @@ def feedback(before: dict, after: dict, *, correction=False) -> dict:
     elif after["target_reached"]:
         title, detail = "已到达人生坐标", "当前区间已结束；可在设置中调整目标年龄。零个剩余方格不代表永久退休。"
     elif delta > 0:
-        title, detail = f"为自己买回 {delta} 个完整自由日", "按当前生活成本估计，净储蓄增加了可自主支配的时间。"
+        title, detail = f"点亮 {delta} 盏灯", "按当前生活成本估计，净储蓄增加了可自主支配的时间。"
     elif delta < 0:
-        title, detail = f"交换了 {-delta} 个完整自由日", "把未来自由交换成今天的价值。机会成本可见，值不值由你判断。"
+        title, detail = f"熄灭 {-delta} 盏灯", "把未来自由交换成今天的价值。机会成本可见，值不值由你判断。"
     elif after["fully_covered"]:
         title, detail = "当前人生区间已被覆盖", "变化已计入超出区间的自由天数，没有下一格需要点亮。"
     elif after["net_savings"] <= 0 and after["asset_freedom"] > 0:
         title, detail = "记录已保存，独立资产桶仍在", "净储蓄不为正。额外起始资产独立折算，不会被负净储蓄自动扣减。"
     else:
         title, detail = "记录已保存", f"估算自由时间为 {after['freedom_days_exact']:.2f} 天，本次没有跨越完整一天的边界。"
-    return {"stats": after, "lit_before": before["lit_count"], "lit_after": after["lit_count"],
+    # The transient light expresses the event. A permanent cell still equals a full day.
+    hours = None
+    if movement and not correction:
+        outgoing = movement == "expense"
+        animation = "extinguish" if outgoing else "light_up"
+        if not recalibrated and before["cost_ready"] and after["cost_ready"]:
+            hours = abs(exact_delta) * 24
+        if recalibrated or not after["cost_ready"]:
+            title = {"expense": "生活消耗已记下", "income": "新增财富已记下", "refund": "退款已冲回"}[movement]
+        elif delta == 0:
+            if hours:
+                title = "自由时间减少" if outgoing else "自由时间增加"
+                detail = "完整灯数未变，本次显示的是估算时间变化。"
+            else:
+                title = "生活消耗已记下" if outgoing else "退款已冲回" if movement == "refund" else "新增财富已记下"
+                detail = "当前可覆盖时间未变，灯阵保留真实天数。"
+        if movement == "refund" and delta > 0 and not recalibrated:
+            title = f"退款点回 {delta} 盏灯"
+    return {"stats": after, "equivalent_hours": hours, "lit_before": before["lit_count"], "lit_after": after["lit_count"],
             "delta": delta, "exact_delta": round(exact_delta, 6), "animation": animation,
             "recalibrated": recalibrated, "title": title, "detail": detail,
             "celebrate": not recalibrated and not before["fully_covered"] and after["fully_covered"]}

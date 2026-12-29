@@ -1,6 +1,7 @@
 """Real HTTP and model regression tests; all data stays in project tmp/."""
 from __future__ import annotations
 
+import base64
 import csv
 from contextlib import closing
 import io
@@ -21,7 +22,7 @@ from urllib.error import HTTPError
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from backend.model import compute, cents, feedback
-from backend.analytics import summarize, habit_summary
+from backend.analytics import summarize, habit_summary, review
 from backend.database import init_db, db
 
 TMP = ROOT / "tmp"
@@ -57,7 +58,7 @@ class ModelTests(unittest.TestCase):
 
     def test_opening_does_not_distort_observation_or_habits(self):
         s = {"birth_date": "2000-01-01", "mode": "advanced", "expense_mode": "ledger"}
-        rows = [tx(10000, "income", "2020-01-01", system_kind="opening_balance"), tx(100, day="2026-09-20")]
+        rows = [tx(10000, "income", "2020-01-01", system_kind="opening_balance"), tx(100, day="2026-09-20", created_at="2026-09-20T16:30:00")]
         result = compute(s, rows, date(2026, 9, 20))
         self.assertEqual(result["tracking_days"], 1)
         self.assertEqual(habit_summary(rows, today=date(2026, 9, 20))["recorded_days"], 1)
@@ -92,12 +93,70 @@ class ModelTests(unittest.TestCase):
         report = summarize(rows, "month", date(2026, 3, 31), today=date(2026, 3, 31))
         self.assertEqual(report["previous_end"], "2026-02-28")
 
+    def test_review_reprices_cost_and_keeps_filtered_trend_separate(self):
+        today = date(2026, 12, 17)
+        rows = [tx(1000, "income", day="2026-12-01"),
+                tx(100, day="2026-12-02", category_id="meal"),
+                tx(40, day="2026-12-08", category_id="transport", note="bus"),
+                tx(20, day="2026-12-09", category_id="transport", nature="necessary"),
+                tx(10, day="2026-12-10", detail_tag="年度会费"), tx(50, day="2026-12-15")]
+        summary = summarize(rows, "week", date(2026,12,13), "transport", today=today)
+        self.assertEqual(summary["trend"][1]["entries"][0]["note"], "bus")
+        self.assertEqual(sum(d["amount"] for d in summary["trend"]), 60)
+        self.assertEqual(summary["total"], 70)
+        cfg = dict(mode="advanced", birth_date="2000-01-01", expense_mode="ledger",
+                   initial_assets=500, use_initial_assets=True)
+        result = review(rows, summary, cfg, today)
+        self.assertEqual(result["annual"],10)
+        week = result["week"]
+        self.assertEqual((week["start"], week["end"]), ("2026-12-21","2026-12-27"))
+        self.assertEqual((week["last"], week["this"], week["previous_same"]), (70,50,70))
+        self.assertIsNone(week["action"])
+        self.assertAlmostEqual(result["simulation"]["hours"], 24*((1350*17/150)-(1280*17/220)))
+        rows[2]["nature"]="adjustable"
+        result = review(rows, summary, dict(cfg, expense_mode="manual", manual_daily_expense=80), today)
+        self.assertAlmostEqual(result["simulation"]["hours"], 21)
+        self.assertEqual(result["week"]["action"]["saving"], 8)
+        self.assertEqual(result["week"]["action"]["target"], 32)
+        self.assertEqual(result["week"]["unknown"]["amount"],50)
+        rows[-1].update(nature="avoidable", category_id="entertainment", detail_tag="小费")
+        action = review(rows, summary, cfg, today)["week"]["action"]
+        self.assertEqual((action["tag"], action["saving"], action["target"]), ("小费", 50, 0))
+        self.assertEqual((action["count"], action["last_amount"], action["this_amount"]), (0, 0, 50))
+
+    def test_review_no_data_and_short_month(self):
+        today = date(2026,3,5)
+        report = summarize([], "month", date(2026,2,7), today=today)
+        self.assertEqual(report["previous_end"], "2026-01-31")
+        result = review([], report, None, today)
+        self.assertIsNone(result["week"]["action"])
+        self.assertIsNone(result["simulation"])
+        self.assertIsNone(result["peak"])
+
     def test_habits_preserve_yesterday_streak_and_longest(self):
-        rows = [tx(1, day=f"2026-09-{d:02}") for d in range(13, 20)]
+        rows = [tx(1, day=f"2026-09-{d:02}", created_at=f"2026-09-{d:02}T08:30:00") for d in range(13, 20)]
         h = habit_summary(rows, today=date(2026, 9, 20))
         self.assertEqual((h["current_streak"], h["longest_streak"]), (7, 7))
         h = habit_summary(rows, today=date(2026, 9, 21))
         self.assertEqual((h["current_streak"], h["longest_streak"]), (0, 7))
+
+    def test_import_not_daily_usage(self):
+        today = date(2026, 9, 20)
+        rows = [tx(1, day=f"2026-09-{d:02}", created_at="2026-09-18T21:00:00",
+                   entry_key=f"bill:{d}") for d in range(1, 18)]
+        rows += [tx(1, day="2026-09-18", created_at="2026-09-19", entry_key="phone:auto"),
+                 tx(1, day="2026-09-19", created_at="invalid"), tx(1),
+                 tx(1, created_at="2026-09-21")]
+        h = habit_summary(rows, today=today)
+        self.assertEqual((h["flow_days"], h["recorded_days"], h["current_streak"], h["longest_streak"]), (20,1,0,1))
+        self.assertEqual(h["registration_days"], [{"date":"2026-09-18","age":2,"source":"import"}])
+        self.assertEqual(sum(cell["count"] for cell in h["grid"]), 1)
+        self.assertFalse(any(a["unlocked"] for a in h["achievements"] if a["id"] in ("days7","streak7")))
+        self.assertIsNone(h["missed_prompt"])
+        self.assertTrue(h["weekly_review"]["available"])
+        h = habit_summary(rows, today=today, archive={"2026-09-18":"entry","2026-09-19":"review"})
+        self.assertEqual(h["current_streak"], 2)
+        self.assertEqual([d["source"] for d in h["registration_days"]], ["entry","review"])
 
 
 class MigrationTests(unittest.TestCase):
@@ -172,6 +231,93 @@ class HttpTests(unittest.TestCase):
     def setup_ledger(self, **overrides):
         values = {"birth_date": "2000-01-01", "mode": "quick", "manual_daily_expense": "100.00", "opening_balance": "10000", "ritual_enabled": False, **overrides}
         return self.request("/api/settings", values)
+
+    def test_management_snapshot_update_delete_and_recover(self):
+        self.setup_ledger()
+        api = "/api/management"
+        key = api + "/snapshots"
+        values = dict(date="2025-11-30", assets="12000.09", debt=2000, available=3200)
+        self.request(key, values | {"available": 12001}, expected=422)
+        self.request(key, values | {"debt": "0.001"}, expected=422)
+        self.request(key, values)
+        before = self.request(api)
+        self.assertEqual(before["snapshots"][0]["net_worth"], 10000.09)
+        self.assertIsNone(before["health"]["last_entry"])
+        saved = self.request("/api/backup")
+        preview = self.request("/api/backup/preview", saved)
+        self.assertEqual(preview["snapshot_count"], 1)
+        self.request(key, values | {"assets": 9000})
+        self.assertEqual(len(self.request(api)["snapshots"]), 1)
+        self.request("/api/backup/restore", {"document": saved, **preview, "confirm": True}, expected=409)
+        self.request(key + "/" + values["date"], method="DELETE")
+        self.assertEqual(self.request(api)["snapshots"], [])
+        preview = self.request("/api/backup/preview", saved)
+        self.request("/api/backup/restore", {"document": saved, **preview, "confirm": True})
+        self.assertEqual(self.request(api)["snapshots"], before["snapshots"])
+
+    def test_activity_archive_round_trip(self):
+        self.setup_ledger(mode="advanced",show_past=True)
+        today = date.today()
+        prior = (today-timedelta(days=36)).isoformat()
+        txid = self.request("/api/transactions",dict(type="expense",amount=15,occurred_on=prior))["transaction"]["id"]
+        state = self.request("/api/state")
+        self.assertEqual(state["stats"]["tracking_days"],37)
+        self.assertEqual(state["habits"]["registration_days"],[dict(date=today.isoformat(),source="entry",age=0)])
+        self.request(f"/api/transactions/{txid}",method="DELETE")
+        doc = self.request("/api/backup")
+        self.assertEqual(doc["habit_state"]["registration_archive"],{today.isoformat():"entry"})
+        doc["habit_state"]["registration_archive"]={prior:"import"}
+        doc["transactions"].append(tx(10, day=prior, id=txid+1))
+        preview = self.request("/api/backup/preview",doc)
+        state = self.request("/api/backup/restore", {"document":doc, **preview, "confirm":True})["state"]
+        self.assertEqual(state["habits"]["registration_days"],[dict(date=prior,source="import",age=36)])
+        self.assertEqual(self.request("/api/backup")["habit_state"],doc["habit_state"])
+        doc["habit_state"]["registration_archive"]={"bad":"entry"}
+        self.request("/api/backup/preview",doc,expected=422)
+
+    def test_read_only_bill_comparison(self):
+        self.setup_ledger()
+        api = "/api/management/reconcile"
+        csv_text = "交易时间,交易对方,商品说明,收/支,金额,交易状态,交易订单号\n2025-11-01 11:45:00,本地餐馆,午餐,支出,24.50,交易成功,1234567890\n"
+        item = dict(name="支付宝.csv", source="alipay", content=base64.b64encode(csv_text.encode()).decode())
+        before = self.request("/api/state")["revision"]
+        self.request(api, dict(files=[item | {"content": "!!!"}]), expected=422)
+        self.request(api, dict(files=[item | {"name": "a.xlsx"}]), expected=422)
+        self.request(api, dict(files=[item], since="2025-12-31", until="2025-01-01"), expected=422)
+        result = self.request(api, dict(files=[item]))
+        self.assertEqual(result["summary"]["official_expenses"], 1)
+        self.assertEqual(result["summary"]["missing"], 1)
+        self.assertFalse(result["summary"]["passed"])
+        self.assertEqual(result["rows"][0]["file"], item["name"])
+        self.assertEqual(self.request("/api/state")["revision"], before)
+
+    def test_immediate_effect_without_crossing_cell_or_double_post(self):
+        self.setup_ledger(opening_balance="1050")
+        for direction, expected in (("expense", "extinguish"), ("income", "light_up")):
+            request = dict(type=direction, amount="12.50", entry_key="light_" + direction)
+            saved = self.request("/api/transactions", request)
+            self.assertEqual((saved["lit_before"], saved["lit_after"]), (10, 10))
+            self.assertEqual((saved["animation"], saved["equivalent_hours"]), (expected, 3))
+            self.assertEqual(self.request("/api/state")["stats"], saved["stats"])
+            replay = self.request("/api/transactions", request)
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(replay["animation"], "none")
+
+    def test_crossing_a_cell_is_not_the_cost_of_an_entire_day(self):
+        self.setup_ledger(opening_balance="1000")
+        saved = self.request("/api/transactions", dict(type="expense", amount="0.25"))
+        self.assertEqual((saved["lit_before"], saved["lit_after"]), (10, 9))
+        self.assertAlmostEqual(saved["equivalent_hours"], 0.06)
+        self.assertEqual(saved["title"], "熄灭 1 盏灯")
+
+    def test_first_expense_is_loss_signal_never_income(self):
+        self.setup_ledger(mode="advanced", expense_mode="ledger")
+        saved = self.request("/api/transactions", dict(type="expense", amount=50))
+        self.assertTrue(saved["recalibrated"])
+        self.assertGreater(saved["lit_after"], 0)
+        self.assertEqual(saved["animation"], "extinguish")
+        self.assertIsNone(saved["equivalent_hours"])
+        self.assertFalse(saved["celebrate"])
 
     def test_real_crud_same_price_and_idempotency(self):
         self.setup_ledger()

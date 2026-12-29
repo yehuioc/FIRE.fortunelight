@@ -14,15 +14,15 @@
     <nav aria-label="主导航">
       <button data-page="home" class="active">指南灯</button><button data-page="analysis">消费分析</button>
       <button data-page="history">完整账本</button><button data-page="activity">记录中心</button>
+      <button data-page="management">经营观察</button>
       <button data-page="guide">使用指南</button><button id="open-settings">设置</button>
     </nav>
   </header>
   <main id="main">
-    <div class="page-heading"><p class="eyebrow" id="page-eyebrow">把钱翻译成时间</p><h1 id="page-title">你的自由，正在发生。</h1><span class="local-badge"><i></i>仅存此电脑 <span id="version"></span></span></div>
+    <div class="page-heading"><p class="eyebrow" id="page-eyebrow">把钱翻译成时间</p><h1 id="page-title">你的自由，正在发生。</h1><span class="local-badge"><i></i>本地账本 · 可配对手机 <span id="version"></span></span></div>
     <div id="error-banner" role="alert" hidden></div>
     <div id="first-run" class="notice" hidden>从人生坐标、日均生活成本和起始自由本金开始。<button id="setup-now">建立指南灯</button><button data-restore>从备份恢复</button></div>
     <section id="page-home" class="page">
-      <button id="weekly-review" class="weekly" hidden><span class="review-dot"></span><span>上周回顾 <small>看清上一周的生活消耗 · 进入消费分析</small></span><span>↗</span></button>
       <div id="home-layout">
         <section class="card overview" data-module="overview" aria-labelledby="overview-title">
           <div class="card-heading"><h2 id="overview-title">自由概览</h2><span id="cost-label" class="tag">生活成本估计</span></div>
@@ -36,17 +36,24 @@
         </section>
         <section class="card life" data-module="life" aria-labelledby="life-title">
           <div class="card-heading"><h2 id="life-title">人生方格</h2><button id="expand-grid" class="text-button">放大查看 ↗</button></div>
-          <div class="canvas-wrap" id="canvas-wrap"><canvas id="grid" aria-label="每一格代表一天。金色为净储蓄覆盖的自由日，蓝色为独立资产覆盖的自由日。"></canvas><div id="grid-empty" class="empty">从今天开始，为自由点一盏灯。</div></div>
-          <div class="legend"><span><i class="gold"></i>自由日</span><span id="asset-legend"><i class="blue"></i>独立资产</span><span><i class="gray"></i>尚未覆盖</span><span id="past-legend"><i class="past"></i>已走过</span></div>
+          <div class="view-controls" role="group" aria-label="灯阵视图">
+            <button id="grid-focus">今天</button><button id="grid-end">末盏灯</button><button id="grid-all">全景</button>
+            <button id="grid-minus" aria-label="缩小灯阵">−</button><button id="grid-plus" aria-label="放大灯阵">＋</button>
+            <span id="grid-position" class="note"></span>
+          </div>
+          <div class="canvas-wrap" id="canvas-wrap"><canvas id="grid" tabindex="0" aria-describedby="grid-legend grid-caption" aria-label="每一格代表一天。金色为净储蓄覆盖的自由日，蓝色为独立资产覆盖的自由日。"></canvas><div id="grid-empty" class="empty">从今天开始，为自由点一盏灯。</div></div>
+          <div class="legend" id="grid-legend">
+            <span id="past-legend"><i class="past"></i>过去 · 无登记档案</span>
+            <span id="tracked-legend"><i class="tracked"></i>过去 · 实际登记日</span>
+            <span id="asset-legend"><i class="blue"></i>独立资产</span>
+            <span><i class="gold"></i>净储蓄</span>
+            <span><i class="gray"></i>尚未覆盖的未来</span>
+          </div>
           <p id="grid-caption" class="note">人生坐标由你设定，不是寿命预测。</p>
-        </section>
-        <section class="card habits" data-module="habits" aria-labelledby="habits-title">
-          <div class="card-heading"><h2 id="habits-title">留下生活的证据</h2><button class="text-button" data-page="activity">记录与成就 ↗</button></div>
-          <div id="habit-stats" class="habit-stats"></div><div id="home-heatmap" class="heatmap" aria-label="最近十二周记录活动"></div>
-          <p class="note">记账本身就是记录。不需要再做一次签到。</p><div id="missed-prompt" class="notice" hidden></div>
         </section>
         <section class="card entry" data-module="entry" aria-labelledby="entry-title">
           <div class="card-heading"><h2 id="entry-title">记一笔真实的账</h2><button class="text-button" data-page="presets">管理快捷标签 ↗</button></div>
+          <div id="missed-prompt" class="notice" hidden></div>
           <form id="entry-form">
             <div class="segmented" role="group" aria-label="事件类型"><button type="button" data-type="expense" class="selected">生活消耗</button><button type="button" data-type="income">新增财富</button></div>
             <div class="form-row"><label>金额（元）<input id="tx-amount" name="amount" type="number" min="0.01" step="0.01" required inputmode="decimal" placeholder="0.00"></label><label>发生日期<input id="tx-date" type="date" required></label></div>
@@ -56,28 +63,41 @@
             <button id="submit-tx" class="primary" type="submit">记录生活消耗</button>
           </form>
         </section>
+        <section class="card recent" data-module="recent"><div class="card-heading"><h2>最近记录</h2><button data-page="history" class="text-button">完整账本 ↗</button></div><div id="recent-list"></div></section>
       </div>
-      <section class="card recent"><div class="card-heading"><h2>最近记录</h2><button data-page="history" class="text-button">完整账本 ↗</button></div><div id="recent-list"></div></section>
+      <section class="card management-brief" aria-labelledby="management-home-title"><div class="card-heading"><h2 id="management-home-title">生活经营</h2><button data-page="management" class="text-button">经营与运行 ↗</button></div><div id="management-home"><p class="note">正在读取经营摘要…</p></div></section>
+      <button id="weekly-review" class="weekly" hidden><span class="review-dot"></span><span>上周回顾 <small>看清上一周的生活消耗 · 进入消费分析</small></span><span>↗</span></button>
+    </section>
+    <section id="page-management" class="page" hidden>
+      <div class="management-toolbar"><p class="muted">先确认记录可靠，再判断钱与时间的去向。</p><button id="refresh-management">刷新观察</button></div>
+      <p id="management-updated" class="note" role="status" aria-live="polite">正在读取经营观察…</p><div id="management-load-error" class="notice" role="alert" hidden></div><div id="management-error" class="notice" role="alert" hidden></div>
+      <section class="card"><div class="card-heading"><h2>采集与运行</h2><span class="tag">手机同步状态</span></div><div id="management-alerts"></div><div id="management-health" class="management-metrics"></div><p class="note">连续无人操作目标至少 7 天，真实使用先观察 30 天。每日人工处理目标不超过 30 秒。前台秒数不包含通知回复、电脑核对或其他线下操作，不能代表全部人工时间。完整自然日需四个 6 小时时段都有健康心跳、没有超过 6 小时的中断、未回复通知、未手动确认遗漏且上报人工时间为 0。心跳只能证明已观察到的状态，不能证明绝对无中断；未上报不当作正常或零操作。</p></section>
+      <div class="two-columns"><section class="card"><h2>上周 · 消费变化</h2><p id="management-week-range" class="note"></p><div id="management-week" class="management-metrics"></div><div id="management-categories"></div><p class="note">对比前四周的周均支出；只反映已记录消费，漏记会影响判断。</p></section><section class="card"><h2>上月 · 个人经营</h2><p id="management-month-range" class="note"></p><div id="management-month" class="management-metrics"></div><p class="note">结余 = 收入 − 支出；不含起始自由本金。净资产变化来自两个相邻月末的资产快照，不把账本结余当作资产增长。</p></section></div>
+      <div class="two-columns"><section class="card"><h2>可能重复发生的支出</h2><div id="management-recurring"></div><p class="note">由已记录的商户与金额发现线索，不等于已确认订阅，也不自动取消扣款。</p></section><section class="card"><h2>下一步值得留意</h2><div id="management-advice"></div><p id="management-runway" class="notice"></p><p class="note">缓冲天数用最近快照的可动用余额 ÷ 上月已记录日均支出粗估，不包含未来收入；数据不全时不能作为安全底线。</p></section></div>
+      <section class="card"><h2>资产快照 · 净资产与可用资金</h2><p class="note">按同一天的实际余额填写，不改变自由模型或交易账本。同一天保存会覆盖原快照，可从下方载入修正。可动用余额是扣除近期必须偿还款后，真正可用于生活的流动资金，不应大于总资产。</p><form id="snapshot-form"><fieldset id="snapshot-fields"><div class="form-row"><label>快照日期<input id="snapshot-date" type="date" required></label><label>总资产（元）<input id="snapshot-assets" type="number" step="0.01" min="0" required inputmode="decimal" placeholder="填实际余额"></label><label>总负债（元）<input id="snapshot-debt" type="number" step="0.01" min="0" required inputmode="decimal" placeholder="填实际余额，确为零则填 0"></label><label>可动用余额（元）<input id="snapshot-available" type="number" step="0.01" min="0" required inputmode="decimal" placeholder="扣除近期必须偿还款"></label></div><div class="toolbar"><button id="save-snapshot" class="primary" type="submit">保存快照</button><button id="reset-snapshot" type="button">清空填写</button><span id="snapshot-editing" class="note"></span></div></fieldset></form><div id="management-snapshots" class="table-scroll"></div></section>
+      <section class="card"><h2>官方账单 · 只读对账</h2><p class="note">选择微信、支付宝或银行的官方导出账单，核对自动采集是否漏记、重复。文件只发送给当前电脑的本地服务解析，不导入或修改账本。验收只覆盖本次所选账单与日期范围，不能代表账户全部流水。</p><form id="reconcile-form"><fieldset id="reconcile-fields"><label>选择 CSV / XLSX / PDF 账单（最多 12 个，合计 45 MiB）<input id="reconcile-files" type="file" accept=".csv,.xlsx,.pdf" multiple></label><div id="reconcile-file-list"></div><div class="form-row"><label>起始日期（可选）<input id="reconcile-since" type="date"></label><label>结束日期（可选）<input id="reconcile-until" type="date"></label></div><p class="note">请核对每份文件的来源；不支持的格式会明确报错。日期留空时按上传账单的可用记录核对。</p><button id="run-reconcile" class="primary" type="submit" disabled>只读核对所选账单</button></fieldset></form><div id="reconcile-result" aria-live="polite"></div></section>
     </section>
     <section id="page-analysis" class="page" hidden>
       <div class="card"><div class="toolbar"><label>统计周期<select id="analysis-period"><option value="week">周</option><option value="month" selected>月</option><option value="year">年</option></select></label><label>周期内任意日期<input id="analysis-anchor" type="date"></label><button id="refresh-analysis">查看</button><a id="export-csv" class="button" href="/api/analysis.csv" download>导出本周期 CSV</a></div><p id="analysis-range" class="note"></p><div id="analysis-metrics" class="summary-metrics"></div></div>
-      <div class="two-columns"><section class="card"><h2>生活消耗花在哪里</h2><div id="category-bars" class="bar-list"></div></section><section class="card"><h2>由你判断的消费性质</h2><p class="note">用于复盘，不影响自由天数，也不代表系统对消费的评价。</p><div id="nature-bars" class="bar-list"></div></section></div>
-      <section class="card"><div class="card-heading"><h2>消费趋势</h2><div class="toolbar"><label>主分类<select id="trend-category"></select></label><label>快捷标签<select id="trend-tag"><option value="">全部标签</option></select></label></div></div><div id="trend-chart"></div><details><summary>查看趋势明细</summary><div id="trend-table"></div></details></section>
+      <section class="card" id="review-panel" aria-label="消费复盘与下周行动" hidden></section>
+      <div class="two-columns"><section class="card"><h2>生活消耗花在哪里</h2><div id="category-bars" class="bar-list"></div></section><section class="card"><h2>由你判断的消费性质</h2><p class="note">必要表示要保留，可调表示价格、频率或方式可变，可省表示下次可跳过。只影响复盘建议和统计，不改变灯数。</p><div id="nature-bars" class="bar-list"></div></section></div>
+      <section class="card"><div class="card-heading"><h2>消费趋势</h2><div class="toolbar"><label>主分类<select id="trend-category"></select></label><label>快捷标签<select id="trend-tag"><option value="">全部标签</option></select></label></div></div><p class="note" id="trend-note"></p><div id="trend-chart"></div><div id="trend-detail" hidden></div><details><summary>查看趋势明细</summary><div id="trend-table"></div></details></section>
     </section>
     <section id="page-history" class="page" hidden><div class="card"><div class="toolbar"><label class="grow">搜索备注或标签<input id="history-query" type="search" maxlength="100" placeholder="例如：午餐、地铁"></label><label>类型<select id="history-type"><option value="">全部</option><option value="expense">生活消耗</option><option value="income">新增财富</option></select></label><label>主分类<select id="history-category"></select></label><button id="search-history">搜索</button></div><p id="history-count" class="note"></p><div id="history-list"></div><div class="pagination"><button id="history-prev">上一页</button><span id="history-page"></span><button id="history-next">下一页</button></div></div></section>
-    <section id="page-activity" class="page" hidden><section class="card"><h2>记录，让选择有依据</h2><p class="muted">没有发生自由事件的日子，不需要为了连续性补一笔假账。</p><div id="activity-stats" class="habit-stats"></div><div id="activity-heatmap" class="heatmap"></div><p class="note">最近 12 周 · 颜色深浅只表示记录次数</p></section><section class="card" id="achievement-card"><h2>成就来自真实账本</h2><p class="note">由账本重新计算，不使用积分。断一天不会抹掉历史最长连续记录。</p><div id="achievements" class="achievement-grid"></div></section></section>
+    <section id="page-activity" class="page" hidden><section class="card"><h2>实际登记档案</h2><p class="muted">按实际写入日统计，包含账单导入和核账补录。手机自动同步、起始本金和没有写入时间的旧记录不计入。</p><div id="activity-stats" class="habit-stats"></div><div id="activity-heatmap" class="heatmap"></div><p class="note" id="activity-caption">最近 12 周 · 同日写入只标一格。</p><details id="activity-archive" hidden><summary>查看实际登记日期</summary><p id="activity-dates" class="note"></p></details></section><section class="card" id="achievement-card"><h2>成就来自真实账本</h2><p class="note">天数和连续性按登记日计算，消费类成就按流水统计，含导入的交易。</p><div id="achievements" class="achievement-grid"></div></section></section>
     <section id="page-presets" class="page" hidden><div class="two-columns"><section class="card"><h2>新建快捷标签</h2><p class="note">填入常见场景，金额始终由你按实际发生额输入。</p><form id="preset-form"><label>主分类<select id="preset-category"></select></label><label>标签名称<input id="preset-label" maxlength="40" required placeholder="例如：工作午餐"></label><label>默认备注<input id="preset-note" maxlength="500"></label><label>默认消费性质<select id="preset-nature"></select></label><button class="primary" type="submit">保存标签</button></form></section><section class="card"><h2>已有快捷标签</h2><p class="note">移除标签不会改动已经保存的历史记录。</p><div id="preset-list"></div></section></div></section>
     <section id="page-guide" class="page" hidden><article class="card prose">
       <p class="eyebrow">使用指南 / 核心理念</p><h2>钱不是终点，选择才是。</h2><p>指南灯把你已经拥有的自由资源，按你采用的生活成本估计，翻译成能自主支配的天数。它帮助看见选择的代价，不要求每一次消费都更少。</p>
       <h3>先建立一个可用的估计</h3><p>上手模式只需要出生日期、目标年龄、日均生活成本和起始自由本金。目标年龄是你选择的人生坐标，不是寿命预测。本金会成为一笔系统基准收入，后续生活消耗从账本净储蓄中扣减。</p>
       <h3>这里只记录“自由事件”</h3><p>新增财富是可用于自己生活的净新增资源；生活消耗是实际发生的个人成本。账户互转、借款本金、投资资产内部搬动，以及已经记过消费的信用卡还款，都不再重复计为收支。退款或报销：编辑原支出为最终净消耗；全额退回时删除原记录。</p>
-      <h3>一格是一天，小数也有意义</h3><p>方格只显示完整自由日。保存真实交易后，小提示会显示估算天数的变化；跨越完整一天才播放点亮或熄灭仪式。消费是把未来自由交换成今天的价值，值不值由你决定。首次建立成本、修改设置或修正旧账时，系统直接重算，不伪装成单笔财富的奖励。</p>
+      <h3>一格是一天，小数也有意义</h3><p>每笔收支存好就刷新。收入点亮，消费熄灭。哪怕只花掉几分钟，也有灯光特写。主灯阵一格仍是完整一天。账本估计下，消费既减少净储蓄，也可能提高日均成本，让已有积蓄能覆盖的时间变短。值不值由你决定。首次建立成本或修正旧账时，系统会重算基准。</p>
       <h3>分类、标签与性质</h3><p>一笔生活消耗只有一个主分类，金额不会重复统计。快捷标签带入分类、默认备注和消费性质，但不会替你填写金额。“必要 / 可调 / 可省”是可选的自我复盘标签，不改变自由天数。缺乏事实的历史记录保留为“未分类 / 未设定”。</p>
-      <h3>看周期，也看同期</h3><p>消费分析支持周、月、年和历史周期。当前周期只与上一周期的对应进度比较；已结束周期按完整周期比较。按主分类、快捷标签查看趋势，CSV 适合阅读与表格分析。上周回顾直接进入上一完整自然周的消费分析。</p>
-      <h3>记录中心与温和提醒</h3><p>累计记录天数、当前连续、历史最长连续、覆盖率和十二周活动格，都来自真实账本；起始本金不算签到。今天还没结束时保留截至昨天的连续链。漏记提示只帮你想起真实发生的事，不生成记录。记录中心、成就、常用入口和回顾灯都可以分别关闭。</p>
+      <h3>看周期，也看同期</h3><p>消费分析支持周、月、年和历史周期。当前周期只与上一周期的对应进度比较；已结束周期按完整周期比较。柱顶显示金额，点柱子可看当日或当月支出。主分类和标签筛选只影响柱图和明细。复盘按当前账本重算少花该笔钱能换回的时间，年付项目用“年度”开头的标签单列。下周行动参考最近完整周和本周进度。上周回顾直接进入上一完整自然周的消费分析。</p>
+      <h3>记录中心与温和提醒</h3><p>登记日按写入时间计算，同一天导入多份账单也只计一天。流水日期用于收支统计，不代表准时登记。今天还没结束时保留截至昨天的连续链。漏记提示只帮你想起真实发生的事，不生成记录。连续记录、活动格和成就只在记录中心展示，可在设置里调整。</p>
       <h3>高级模式：把输入控制权交给你</h3><p>生活成本可改用“累计生活消耗 ÷ 首笔真实记录至今天的跨度”，也可覆盖统计天数。账本估计会受到漏记、补账和时间推移影响，它不是绝对真值。额外起始资产是独立折算的桶，负净储蓄不会直接扣掉它；不要与起始自由本金重复填写同一笔钱。切换上手模式会停用这些高级参数，切回时可恢复。</p>
       <h3>FREE 表示什么</h3><p>按当前生活成本估计与人生坐标，现有自由资源已覆盖剩余人生区间。它不是永久退休证明，不预测通胀、投资收益或未来支出；修改假设会改变结果。</p>
-      <h3>本地使用与备份</h3><p>账本保存在此电脑的 SQLite 文件中，无账号、无云同步。设置中的 JSON 导出用于完整恢复；恢复前会预览并自动备份当前数据库。支持导入微信小程序 v1 / v2 JSON 备份，源码压缩包不含你的手机账本。请把备份另存到你信任的位置，本地存储本身不等于灾备。</p>
+      <h3>本地使用与备份</h3><p>账本保存在此电脑的 SQLite 文件中，无云端账号。启用安卓采集后，手机先在本机暂存记录，再通过已配对的私有局域网加密同步到电脑；电脑和手机可能都持有记录。配对码具有入账权限，只在自己的设备之间传递。设置中的 JSON 导出用于完整恢复；恢复前会预览并自动备份当前数据库。支持导入微信小程序 v1 / v2 JSON 备份，源码压缩包不含你的手机账本。请把备份另存到你信任的位置，本地存储本身不等于灾备。</p>
+      <h3>从记录到生活经营</h3><p>经营观察会主动显示上周消费、上月结余与运行异常。周月指标只反映已记录数据；没有数据时显示“暂无数据”，不把漏记当作零支出。资产快照独立保存总资产、负债与可动用余额，帮助观察净资产与生活缓冲，不重复记为收入。官方账单对账只检查本次样本，结果不会修改账本；疑似记录与人工匹配不充作自动覆盖。</p>
       <h3>按自己的习惯摆放</h3><p>设置中可切换深夜金 / 纸上自由、系统字体 / 宋体、85%–115% 字号，以及四个首页模块的顺序。可以关闭声音、仪式或各项记录反馈，不影响账本和计算。</p>
       <button id="replay-guide">重新播放新手引导</button>
     </article></section>
@@ -100,10 +120,17 @@
   </dialog>
   <dialog id="onboarding-dialog"><div class="dialog-header"><span class="eyebrow">FORTUNE LIGHT</span><button data-close aria-label="稍后阅读">×</button></div><div id="onboarding-content" class="prose"></div><div class="dialog-actions"><button id="onboarding-prev">上一步</button><button id="onboarding-next" class="primary">继续</button></div><button data-restore class="text-button">已有账本？从 JSON 备份恢复</button></dialog>
   <dialog id="edit-dialog"><div class="dialog-header"><h2>修正这笔记录</h2><button data-close aria-label="关闭编辑">×</button></div><form id="edit-form"><div class="form-row"><label>类型<select id="edit-type"><option value="expense">生活消耗</option><option value="income">新增财富</option></select></label><label>日期<input id="edit-date" type="date" required></label></div><label>金额<input id="edit-amount" type="number" step="0.01" min="0.01" required></label><div class="form-row"><label>主分类<select id="edit-category"></select></label><label>消费性质<select id="edit-nature"></select></label></div><label>标签<input id="edit-tag" maxlength="40"></label><label>备注<input id="edit-note" maxlength="500"></label><p class="note">退款 / 报销后可改为最终净消耗。全额退回时删除记录。修正会重算账本，不播放财富获得仪式。</p><div class="dialog-actions"><button type="button" data-close>取消</button><button type="submit" class="primary">保存修正</button></div></form></dialog>
-  <dialog id="restore-dialog"><div class="dialog-header"><h2>恢复前确认</h2><button data-close aria-label="取消恢复">×</button></div><div id="restore-preview"></div><p class="notice">恢复会替换当前账本、设置与快捷标签。系统会先在本地保存可回退的数据库副本。</p><div class="dialog-actions"><button data-close>取消</button><button id="confirm-restore" class="primary">备份当前数据并恢复</button></div></dialog>
+  <dialog id="restore-dialog"><div class="dialog-header"><h2>恢复前确认</h2><button data-close aria-label="取消恢复">×</button></div><div id="restore-preview"></div><p class="notice">恢复会替换当前账本、设置、快捷标签与资产快照，并重置本机运行观测日志。系统会先在本地保存可回退的数据库副本。</p><div class="dialog-actions"><button data-close>取消</button><button id="confirm-restore" class="primary">备份当前数据并恢复</button></div></dialog>
   <input id="restore-file" type="file" accept=".json,application/json" hidden>
-  <div id="ritual-overlay" hidden><div class="ritual-copy"><p class="eyebrow">每一格，都是一天自由</p><strong id="ritual-title"></strong><span id="ritual-count"></span><button id="skip-ritual">跳过动画</button></div></div>
+  <aside id="ritual-overlay" aria-label="自由时间回执" hidden>
+    <div class="ritual-copy">
+      <div class="ritual-heading"><strong id="ritual-title"></strong><button id="skip-ritual" type="button">跳过动画</button></div>
+      <span id="ritual-time"></span>
+    </div>
+    <div class="ritual-stage"><canvas id="ritual-grid" aria-hidden="true"></canvas></div>
+    <div class="ritual-caption"><span id="ritual-count"></span><span id="ritual-detail"></span></div>
+  </aside>
   <dialog id="celebration"><p class="eyebrow">CURRENT HORIZON FULLY COVERED</p><h2>FREE</h2><h3>财 富 自 由</h3><p>按当前生活成本估计，你的自由资源已覆盖所选人生区间。</p><p class="note">保留选择，也继续校准。这不是永久退休证明。</p><button class="primary" data-close>回到我的生活</button></dialog>
-  <script src="/grid.js"></script><script src="/app.js"></script>
+  <script src="/grid.js"></script><script src="/management.js"></script><script src="/app.js"></script>
 </body>
 </html>

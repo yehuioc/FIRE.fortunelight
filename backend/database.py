@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("FORTUNE_DB_PATH", ROOT / "data" / "ledger.db")).resolve()
+DB_VERSION = 102
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -84,6 +85,22 @@ def init_connection(conn: sqlite3.Connection) -> None:
       UNIQUE(category_id, label)
     );
     CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS phone_receipts (
+      id TEXT PRIMARY KEY,
+      digest TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('expense', 'income', 'refund')),
+      amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+      original_id TEXT REFERENCES phone_receipts(id)
+    );
+    CREATE TABLE IF NOT EXISTS wealth_snapshots (
+      date TEXT PRIMARY KEY, assets INTEGER NOT NULL, debt INTEGER NOT NULL, available INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS device_observations (
+      received INTEGER PRIMARY KEY, day TEXT NOT NULL, device TEXT NOT NULL,
+      seconds INTEGER NOT NULL, healthy INTEGER NOT NULL, payload TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_observation_day ON device_observations(day);
+    CREATE INDEX IF NOT EXISTS idx_phone_refund_original ON phone_receipts(original_id);
     CREATE TRIGGER IF NOT EXISTS tx_cents_insert AFTER INSERT ON transactions
     WHEN NEW.amount_cents IS NULL BEGIN
       UPDATE transactions SET amount_cents = CAST(ROUND(NEW.amount * 100) AS INTEGER) WHERE id = NEW.id;
@@ -92,9 +109,15 @@ def init_connection(conn: sqlite3.Connection) -> None:
     WHEN NEW.amount != OLD.amount BEGIN
       UPDATE transactions SET amount_cents = CAST(ROUND(NEW.amount * 100) AS INTEGER) WHERE id = NEW.id;
     END;
-    PRAGMA user_version = 100;
     """)
-    for table in ("settings", "transactions", "expense_presets"):
+    fields = {r[1] for r in conn.execute("PRAGMA table_info(phone_receipts)")}
+    for col in ("source", "merchant", "occurred_on", "capture_mode", "captured_at", "order_hash"):
+        if col not in fields:
+            kind = "INTEGER" if col == "captured_at" else "TEXT"
+            conn.execute(f"ALTER TABLE phone_receipts ADD COLUMN {col} {kind}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_order ON phone_receipts(source,order_hash)")
+    conn.execute(f"PRAGMA user_version = {DB_VERSION}")
+    for table in ("settings", "transactions", "expense_presets", "wealth_snapshots", "phone_receipts"):
         for action in ("INSERT", "UPDATE", "DELETE"):
             conn.execute(f"""CREATE TRIGGER IF NOT EXISTS revision_{table}_{action.lower()}
                 AFTER {action} ON {table} BEGIN
@@ -124,9 +147,11 @@ def init_db(path: Path = DB_PATH) -> None:
     if path.exists() and path.stat().st_size:
         with closing(sqlite3.connect(path)) as old:
             version = old.execute("PRAGMA user_version").fetchone()[0]
-        if version > 100:
+        if version > DB_VERSION:
             raise RuntimeError("数据库来自更新版本，拒绝降级打开。请使用对应版本或恢复备份。")
         if version < 100:
             backup_database(path, "before-v1-migration")
+        elif version < DB_VERSION:
+            backup_database(path, "before-phone-sync-migration")
     with db(path) as conn:
         init_connection(conn)

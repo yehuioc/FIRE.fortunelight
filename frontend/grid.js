@@ -3,7 +3,7 @@
    [POS] frontend/grid.js — 渲染 / 持续追焦 / 钟磬·冥音合成
    [INPUT] DOM canvas#grid · state { total_cells, lit_count, overflow } · audio (optional)
    [OUTPUT] window.LifeGrid · window.Starfield · window.RitualAudio
-   [PROTOCOL] 修改动画规格先改 设计方案.md §5.4
+   [设计依据] 设计方案.md · 每次登记都能看见时间变化
    ============================================ */
 
 (() => {
@@ -12,9 +12,9 @@
   // ---------- 色板（与 CSS tokens 对齐） ----------
   const C = {
     bg:        '#0a0a12',
-    past:      '#16161e',  // 已度过 · 纯过去（无记账覆盖）
-    tracked:   '#2c2418',  // 已度过且已纳入记账 · 暖灰金
-    unlit:     '#2a2a3a',
+    past:      '#191b26',  // 已度过 · 纯过去（无记账覆盖）
+    tracked:   '#80563b',  // 已度过且已纳入记账 · 暖灰金
+    unlit:     '#3c4a60',
     unlitDim:  '#1f1f2c',
     asset:     '#9cc3ff',  // 起始资产带来的自由 · 月光银蓝
     assetSoft: '#c0d8ff',  // 资产 highlight
@@ -28,13 +28,8 @@
   // ---------- 工具 ----------
   const easeOutQuart = t => 1 - Math.pow(1 - t, 4);
   const lerp = (a, b, t) => a + (b - a) * t;
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
   const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const hexToRgb = h => { const n = parseInt(h.slice(1), 16); return [(n>>16)&255,(n>>8)&255,n&255]; };
-  const RGB = {
-    unlit: hexToRgb(C.unlit), gold: hexToRgb(C.gold),
-    goldBloom: hexToRgb(C.goldBloom), ember: hexToRgb(C.ember), ash: hexToRgb(C.ash),
-  };
   // 颜色按数组返回 · 便于多次混合
   const mixArr = (a, b, t) => [
     Math.round(lerp(a[0], b[0], t)),
@@ -43,21 +38,17 @@
   ];
   const toRgb = a => `rgb(${a[0]},${a[1]},${a[2]})`;
 
-  // ---------- 仪式节奏（再次放慢 · 克制 · 同步）----------
-  const IGNITE_MS = 2000;        // 单格点亮完整时长
-  const EXTINGUISH_MS = 2600;    // 单格熄灭完整时长
-  const FOLLOW_RATE = 8.0;       // camera 追焦阻尼速率（1/秒）· 越大越紧 · 高速避免格子超过 camera
-  const CAMERA_SETTLE_MS = 1100; // 收尾归位等待时长
+  const IGNITE_MS = 480;
+  const EXTINGUISH_MS = 650;
+  const FOLLOW_RATE = 15;
+  const CAMERA_SETTLE_MS = 270;
+  const SPARK_COUNT = 28;
 
   // 每格之间的触发间隔（鼓点感）
   const intervalFor = (delta) => {
-    if (delta <= 3)   return 780;
-    if (delta <= 8)   return 540;
-    if (delta <= 20)  return 340;
-    if (delta <= 60)  return 180;
-    if (delta <= 200) return 78;
-    if (delta <= 800) return 26;
-    return 10;
+    if (delta <= 3) return 155;
+    if (delta <= 8) return 110;
+    return 65;
   };
 
   // 单格音量（自适应 · 大 delta 时降低避免叠加爆音）
@@ -89,27 +80,27 @@
 
   // ignite: 颜色单调 unlit→gold（不回退）· halo / scale 走 envelope 脉冲
   // 关键修复：颜色路径不再绑定 envelope，避免 release 期格子退回暗色造成"重复点亮"错觉
-  const igniteFrame = (t) => {
+  const igniteFrame = (t, C, RGB) => {
     if (t >= 1) return { color: C.gold, halo: 0.08, scale: 1.0 };
     const env = envelope(t, 0.10, 1.4);
     // 颜色：22% 时间内单调 ramp 到 gold，之后稳态保持
     // ⚠ clamp 必须在 easing 输入端 · easeOutQuart 对 x>1 返回负值，会导致 RGB 跑黑
     const colorT = easeOutQuart(Math.min(1, t / 0.22));
     let c = mixArr(RGB.unlit, RGB.gold, colorT);
-    // peak 时叠少量 bloom highlight（脉冲 · 不影响基色）
-    c = mixArr(c, RGB.goldBloom, env * env * 0.45);
-    return { color: toRgb(c), halo: env * 0.48, scale: 1 + env * 0.16 };
+    // 白金闪光只落在本次点亮的灯上，随后回到稳定金色。
+    c = mixArr(c, RGB.goldBloom, env * env);
+    return { color: toRgb(c), halo: env * 0.72, scale: 1 + env * 0.28 };
   };
 
-  // extinguish: 金→暗金褐→灰烬→暗 · 全程暖色暗化 · 不引入红色警示
-  // 调性：失去 = 平静的黯淡，不是报警
-  const extinguishFrame = (t) => {
+  // 熄灭时逐格闪一次橘红，再褪成灰烬与暗格。
+  const extinguishFrame = (t, C, RGB) => {
     if (t >= 1) return { color: C.unlit, halo: 0, scale: 1 };
     const env = envelope(t, 0.18, 1.4);
-    // 颜色单调下降：65% 时间内从 gold linear 过渡到 ash，末段 ash→unlit
     let c;
-    if (t < 0.65) {
-      c = mixArr(RGB.gold, RGB.ash, t / 0.65); // linear · 避免快速跳变
+    if (t < 0.18) {
+      c = mixArr(RGB.gold, RGB.ember, easeOutQuart(t / 0.18));
+    } else if (t < 0.65) {
+      c = mixArr(RGB.ember, RGB.ash, (t - 0.18) / 0.47);
     } else {
       c = mixArr(RGB.ash, RGB.unlit, easeOutQuart((t - 0.65) / 0.35));
     }
@@ -245,12 +236,13 @@
     constructor(canvas, audio = null) {
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
+      if (!this.ctx) throw new Error('Canvas 2D unavailable');
       this.dpr = Math.min(window.devicePixelRatio || 1, 2);
       this.audio = audio;
       this.totalCells = 0;
       this.futureCells = 0;
       this.pastCells = 0;       // 已度过天数（show_past 关闭时为 0）
-      this.trackedPastCells = 0;// past 段中"已纳入记账"的尾部
+      this.registered = new Set();
       this.litCount = 0;        // 未来格中已点亮总数 = assetLit + incomeLit
       this.assetLit = 0;        // 起始资产带来的自由格数（在 income 之前）
       this.incomeLit = 0;       // 净储蓄带来的自由格数
@@ -266,45 +258,48 @@
       this.lastTick = performance.now();
       this.animations = new Map();
       this.rafId = null;
-      this.needsRedraw = true;
       this.bound = false;
-      this.paused = false;       // 彩蛋期间暂停渲染 · 释放主线程
+      this.paused = true;
       this.userZoom = 1.0;       // 用户滚轮缩放
+      this.setTheme('midnight');
     }
 
-    pause()  { this.paused = true; }
-    resume() { this.paused = false; this.needsRedraw = true; this.lastTick = performance.now(); }
+    pause() {
+      this.paused = true;
+      if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    resume() {
+      this.paused = false;
+      this.lastTick = performance.now();
+      this.invalidate();
+    }
 
     mount() {
       if (this.bound) return;
       this.bound = true;
-      let resizeTimer = null;
-      window.addEventListener('resize', () => {
-        if (resizeTimer) return;
-        resizeTimer = requestAnimationFrame(() => {
-          this.resize();
-          resizeTimer = null;
-        });
-      });
       this.resize();
-      this.loop();
+      this.resume();
     }
 
-    setData({ total_cells, lit_count, overflow, past_cells, future_cells, asset_lit, income_lit, tracked_past_cells }) {
+    setData({ total_cells, lit_count, overflow, past_cells, future_cells, asset_lit, income_lit, registration_days = [] }) {
+      const changed = this.totalCells !== total_cells || this.pastCells !== (past_cells || 0) || this.litCount !== (lit_count || 0);
       this.totalCells = total_cells || 0;
       this.pastCells = past_cells || 0;
-      this.trackedPastCells = Math.min(tracked_past_cells || 0, this.pastCells);
+      this.registered = new Set(registration_days.filter(d => d.age > 0 && d.age <= this.pastCells)
+        .map(d => this.pastCells - d.age));
       this.futureCells = future_cells ?? this.totalCells;
       this.assetLit = Math.min(asset_lit || 0, this.futureCells);
       this.incomeLit = Math.min(income_lit || 0, Math.max(0, this.futureCells - this.assetLit));
       this.litCount = Math.min(lit_count || 0, this.futureCells);
       this.overflow = overflow || 0;
-      this.relayout();
-      this.needsRedraw = true;
+      if (changed) this.relayout();
+      this.invalidate();
     }
 
     resize() {
       const rect = this.canvas.parentElement.getBoundingClientRect();
+      if (!rect.width || !rect.height || (this.cssW === rect.width && this.cssH === rect.height)) return;
       this.canvas.width  = Math.floor(rect.width  * this.dpr);
       this.canvas.height = Math.floor(rect.height * this.dpr);
       this.canvas.style.width  = rect.width  + 'px';
@@ -312,32 +307,57 @@
       this.cssW = rect.width;
       this.cssH = rect.height;
       this.relayout();
-      this.needsRedraw = true;
+      if (this.focusCell !== null && this.focusCell !== undefined) {
+        this.setCameraToCell(this.focusCell, this.cameraTarget.scale);
+      }
+      this.invalidate();
     }
 
-    /** 填满式自适应：搜索能容纳全部格子的最大单格尺寸 */
+    // Use one map in the card, expanded view, overview and registration animation.
+    // Its proportions depend only on the number of days, never on screen size or zoom.
     relayout() {
       if (!this.totalCells || !this.cssW) return;
-      const padding = this.padding;
-      const W = Math.max(40, this.cssW - padding * 2);
-      const H = Math.max(40, this.cssH - padding * 2);
-      const N = this.totalCells;
-      let best = { cell: 2, cols: 1, rows: N, gap: 0 };
-      for (let s = 40; s >= 0.5; s -= 0.5) {
-        const gap = s >= 1.5 ? 1 : 0.5;
-        const cols = Math.floor((W + gap) / (s + gap));
-        if (cols < 1) continue;
-        const rows = Math.ceil(N / cols);
-        const totalH = rows * s + Math.max(0, rows - 1) * gap;
-        if (totalH <= H) { best = { cell: s, cols, rows, gap }; break; }
+      const count = this.totalCells;
+      this.cols = Math.min(count, Math.ceil(Math.sqrt(count * 16 / 9)));
+      this.rows = Math.ceil(count / this.cols);
+      const inset = this.viewport ? 12 : this.padding;
+      this.fitPitch = Math.min(48, Math.max(1,this.cssW-2*inset)/this.cols,
+                                   Math.max(1,this.cssH-2*inset)/this.rows);
+      const view = this.viewport;
+      if (!view || view.mode === 'all') {
+        this.sizeGrid(this.fitPitch);
+        this.grid.x = (this.cssW - this.grid.w)/2;
+        this.grid.y = (this.cssH - this.grid.h)/2;
+        this.reportView();
+        return;
       }
-      this.cellSize = best.cell;
-      this.cols = best.cols;
-      this.rows = best.rows;
-      this.gap  = best.gap;
-      const gridW = best.cols * best.cell + (best.cols - 1) * best.gap;
-      const gridH = best.rows * best.cell + (best.rows - 1) * best.gap;
-      this.grid = { w: gridW, h: gridH, x: (this.cssW - gridW) / 2, y: (this.cssH - gridH) / 2 };
+      if (view.mode === 'manual') {
+        const center = view.center;
+        this.sizeGrid(Math.max(view.pitch, this.fitPitch));
+        this.grid.x = this.cssW/2 - center.x * this.pitch;
+        this.grid.y = this.cssH/2 - center.y * this.pitch;
+        this.clampView();
+        return;
+      }
+      this.sizeGrid(Math.max(view.expanded ? 22 : 17, this.fitPitch));
+      const today = Math.min(this.pastCells, count - 1);
+      const end = Math.min(count - 1, today + Math.max(0, this.litCount - 1));
+      const a = this.cellCenter(today), b = this.cellCenter(end);
+      const fits = Math.abs(a.cx-b.cx) + 2*this.pitch <= this.cssW &&
+                   Math.abs(a.cy-b.cy) + 2*this.pitch <= this.cssH;
+      const focus = view.mode === 'end' ? b : fits ? {cx:(a.cx+b.cx)/2,cy:(a.cy+b.cy)/2} : a;
+      const align = (size, extent, center) => extent <= size-24 ? (size-extent)/2
+        : Math.max(size-extent-12,Math.min(12,size/2-center));
+      this.grid.x = align(this.cssW,this.grid.w,focus.cx);
+      this.grid.y = align(this.cssH,this.grid.h,focus.cy);
+      this.reportView();
+    }
+
+    sizeGrid(pitch) {
+      this.pitch = pitch;
+      this.gap = pitch * .16;
+      this.cellSize = pitch - this.gap;
+      this.grid = {w:this.cols*pitch-this.gap,h:this.rows*pitch-this.gap,x:0,y:0};
     }
 
     cellRect(idx) {
@@ -365,12 +385,16 @@
 
     // ---------- camera 追焦 ----------
     setCameraToCell(idx, scale) {
+      this.focusCell = idx;
       const { cx, cy } = this.cellCenter(idx);
       const centerX = this.cssW / 2;
       const centerY = this.cssH / 2;
       this.cameraTarget = { scale, tx: scale * (centerX - cx), ty: scale * (centerY - cy) };
     }
-    resetCamera() { this.cameraTarget = { scale: 1, tx: 0, ty: 0 }; }
+    resetCamera() {
+      this.focusCell = null;
+      this.cameraTarget = { scale: 1, tx: 0, ty: 0 };
+    }
     cameraConverged() {
       return Math.abs(this.camera.scale - this.cameraTarget.scale * this.userZoom) < 0.003
           && Math.abs(this.camera.tx    - this.cameraTarget.tx    * this.userZoom) < 0.4
@@ -378,9 +402,10 @@
     }
 
     // ---------- 主循环 ----------
-    loop() {
-      const tick = (now) => {
-        if (this.paused) { this.rafId = requestAnimationFrame(tick); return; }
+    invalidate() {
+      if (this.paused || this.rafId !== null || document.hidden) return;
+      this.rafId = requestAnimationFrame(now => {
+        this.rafId = null;
         const dt = Math.min(0.05, (now - this.lastTick) / 1000);
         this.lastTick = now;
         const k = 1 - Math.exp(-FOLLOW_RATE * dt);
@@ -389,37 +414,22 @@
         this.camera.tx    = lerp(this.camera.tx,    this.cameraTarget.tx * this.userZoom,    k);
         this.camera.ty    = lerp(this.camera.ty,    this.cameraTarget.ty * this.userZoom,    k);
 
-        const moving = !this.cameraConverged();
-        // today 呼吸需要持续重绘
-        const breathing = !prefersReducedMotion() && this.totalCells > 0 && this.pastCells < this.totalCells && now - (this.lastBreath || 0) > 80;
-        if (breathing) this.lastBreath = now;
-        if (!document.hidden && (this.animations.size > 0 || this.needsRedraw || moving || breathing)) {
-          this.draw();
-          this.needsRedraw = false;
+        try {
+          this.draw(now);
+        } catch (error) {
+          if (!this.onDrawError) throw error;
+          this.onDrawError(error);
+          return;
         }
-
-        // 在动画 dur 完成的瞬间把状态注入 litCount + 同步两段（asset / income）
-        const past = this.pastCells;
-        for (const [idx, a] of this.animations) {
-          if (now - a.t0 >= a.dur) {
-            const rel = idx - past;
-            if (a.type === 'ignite')          this.litCount = Math.max(this.litCount, rel + 1);
-            else if (a.type === 'extinguish') this.litCount = Math.min(this.litCount, rel);
-            this._syncLitSegments();
-            this.animations.delete(idx);
-            this.onProgress?.(this.litCount);
-          }
-        }
-        this.rafId = requestAnimationFrame(tick);
-      };
-      this.rafId = requestAnimationFrame(tick);
+        if (!this.cameraConverged()) this.invalidate();
+      });
     }
 
     // ---------- 绘制 ----------
-    draw() {
-      const { ctx, dpr } = this;
+    draw(now) {
+      const { ctx, dpr, colors } = this;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = C.bg;
+      ctx.fillStyle = colors.bg;
       ctx.fillRect(0, 0, this.cssW, this.cssH);
 
       const { scale, tx, ty } = this.camera;
@@ -428,29 +438,38 @@
       ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * (cx - cx * scale + tx), dpr * (cy - cy * scale + ty));
 
       this.drawGrid(ctx);
-      this.drawAnimating(ctx);
+      this.drawAnimating(ctx, now);
       this.drawToday(ctx); // today 高亮恒在最上层
+      this.drawImpact(ctx, now);
+      if (this.viewport && this.litCount > 1 && this.cellSize >= 4) {
+        const r = this.cellRect(this.pastCells + this.litCount - 1);
+        ctx.strokeStyle = this.colors.goldBloom;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(r.x-1,r.y-1,r.w+2,r.h+2);
+      }
     }
 
     drawGrid(ctx) {
+      const C = this.colors;
       const total = this.totalCells;
       if (!total) return;
       const cell = this.cellSize;
       const step = cell + this.gap;
       const past = this.pastCells;
-      const tracked = this.trackedPastCells;
-      const trackedStart = Math.max(0, past - tracked);
       const assetEnd = past + this.assetLit;
       const incomeEnd = assetEnd + this.incomeLit;
       const animating = this.animations;
 
-      // ① 纯过去（无记账） · idx [0, trackedStart)
-      if (trackedStart > 0) {
-        this._fillRange(ctx, C.past, 0, trackedStart, step, cell, animating);
-      }
-      // ② 已记账的过去 · idx [trackedStart, past)
-      if (tracked > 0) {
-        this._fillRange(ctx, C.tracked, trackedStart, past, step, cell, animating);
+      // Mark only actual write dates. Imported purchases can be months older.
+      this._fillRange(ctx, C.past, 0, past, step, cell, this.registered);
+      if (this.registered.size) {
+        ctx.fillStyle = C.tracked;
+        ctx.beginPath();
+        for (const i of this.registered) {
+          const r = this.cellRect(i);
+          ctx.rect(r.x, r.y, cell, cell);
+        }
+        ctx.fill();
       }
       // ③ 起始资产自由（月光银蓝） · idx [past, assetEnd)
       if (this.assetLit > 0) {
@@ -507,8 +526,7 @@
       const r = this.cellRect(idx);
       const cx = r.x + r.w / 2;
       const cy = r.y + r.h / 2;
-      // 1.6s 呼吸周期
-      const breath = 0.5 + 0.5 * Math.sin(performance.now() * 0.0040);
+      const breath = 0.5;
       const intensity = 0.55 + 0.45 * breath;
 
       // 外圈光晕（additive）
@@ -522,22 +540,23 @@
       ctx.fillRect(cx - haloR, cy - haloR, haloR * 2, haloR * 2);
       ctx.globalCompositeOperation = 'source-over';
 
-      // 中心格本体 · 用 goldBloom 强标识（无论 today 是 lit 还是 unlit 都覆盖为发光）
+      // Keep the actual funding colour visible under the highlight.
+      if (this.viewport && r.w >= 5) {
+        ctx.fillStyle = this.assetLit ? this.colors.asset : this.incomeLit ? this.colors.gold : this.colors.unlit;
+        ctx.fillRect(r.x,r.y,r.w,r.h);
+      }
       const s = 1 + breath * 0.10;
       const w = r.w * s, h = r.h * s;
-      ctx.strokeStyle = C.goldBloom;
+      ctx.strokeStyle = this.colors.goldBloom;
       ctx.lineWidth = Math.max(0.4, r.w * 0.15);
       ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
     }
 
-    drawAnimating(ctx) {
-      const now = performance.now();
-      const size = this.animations.size;
-      // 大批量动画时降级 halo 渲染 · 避免 createRadialGradient 数百次/帧
-      const haloStep = size > 100 ? Math.ceil(size / 40) : 1;
+    drawAnimating(ctx, now) {
+      const haloStep = Math.max(1, Math.ceil(this.animations.size / 14));
       let counter = 0;
       for (const [idx, a] of this.animations) {
-        const t = Math.min(1, (now - a.t0) / a.dur);
+        const t = Math.max(0, Math.min(1, (now - a.t0) / a.dur));
         const frame = a.anim(t);
         const r = this.cellRect(idx);
         const cx = r.x + r.w / 2;
@@ -564,24 +583,113 @@
       }
     }
 
+    drawImpact(ctx, now) {
+      const impact = this.impact;
+      if (!impact) return;
+      const t = Math.max(0, (now - impact.start) / impact.duration);
+      if (t >= 1) return;
+
+      const { cx, cy } = impact.index === null
+        ? { cx: this.cssW / 2, cy: this.cssH / 2 } : this.cellCenter(impact.index);
+      const z = this.camera.scale;
+      const amplitude = impact.ignite
+        ? Math.min(1, t / .09) * (1 - t)
+        : Math.min(1, t / .04) * Math.pow(1 - t, 2.4);
+      // Added time sends light out from the cell. Spent time pulls the light
+      // inward first, while embers continue to fall away.
+      const radius = (impact.ignite
+        ? 24 + 90 * easeOutQuart(t)
+        : 14 + 90 * Math.pow(1 - t, 3)) / z;
+      const color = impact.ignite ? '255,190,85' : '255,101,59';
+      const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+      glow.addColorStop(0, `rgba(${color},${.75 * amplitude})`);
+      glow.addColorStop(.4, `rgba(${color},${.25 * amplitude})`);
+      glow.addColorStop(1, `rgba(${color},0)`);
+      ctx.fillStyle = glow;
+      ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2);
+
+      ctx.strokeStyle = `rgba(${color},${amplitude * .9})`;
+      ctx.lineWidth = 1.8 / z;
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius * .85, 0, Math.PI * 2);
+      ctx.stroke();
+      if (impact.index !== null && impact.closeup) {
+        const size = Math.max(this.cellSize * .72, 9 / z) * (impact.ignite ? 1 : 1 - t * .45);
+        ctx.strokeStyle = `rgba(${impact.ignite ? '255,239,188' : color},${amplitude})`;
+        ctx.lineWidth = 2 / z;
+        ctx.strokeRect(cx - size, cy - size, size * 2, size * 2);
+      }
+      for (let i = 0; i < SPARK_COUNT; i++) {
+        const angle = i * 2.39996;
+        const spread = (12 + (i * 29) % 107) * (impact.ignite ? easeOutQuart(t) : t * .8) / z;
+        const x = cx + Math.cos(angle) * spread;
+        const y = cy + Math.sin(angle) * spread + (impact.ignite ? -12 : 37) * t * t / z;
+        const size = (1 + i % 3) * (1 - t * .6) / z;
+        const colorByAge = impact.ignite ? '255,234,166' : t > .35 ? '195,171,161' : color;
+        const opacity = Math.min(1, t / .08) * Math.pow(1 - t, 1.15);
+        ctx.fillStyle = `rgba(${colorByAge},${opacity})`;
+        ctx.fillRect(x, y, size, size * (i % 4 === 0 ? 2 : 1));
+      }
+    }
+
     pickScale(delta) { return pickScale(delta); }
 
-    /** 鼠标聚焦缩放 · mx/my = 相对 canvas 的 CSS 像素 · dir = 1 放大 / -1 缩小 */
-    zoomAt(mx, my, dir) {
-      const ZOOM_MIN = 0.4, ZOOM_MAX = 6.0, ZOOM_STEP = 0.12;
-      const oldZ = this.userZoom;
-      const newZ = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, oldZ + dir * ZOOM_STEP));
-      if (newZ === oldZ) return;
-      const cx = this.cssW / 2;
-      const cy = this.cssH / 2;
-      const oldGridX = (mx - cx + cx * oldZ) / oldZ;
-      const oldGridY = (my - cy + cy * oldZ) / oldZ;
-      const offsetX = mx - cx + cx * newZ - newZ * oldGridX;
-      const offsetY = my - cy + cy * newZ - newZ * oldGridY;
-      this.userZoom = newZ;
-      this.cameraTarget.tx = offsetX / newZ;
-      this.cameraTarget.ty = offsetY / newZ;
-      this.needsRedraw = true;
+    showView(mode = 'today', expanded = this.viewport?.expanded || false) {
+      this.viewport = {mode, expanded};
+      this.relayout();
+      this.invalidate();
+    }
+
+    clampView() {
+      // Let an edge cell reach the centre, but never pan the map out of sight.
+      const clamp = (size,extent,pos) => Math.min(size/2-this.cellSize/2,
+        Math.max(size/2-extent+this.cellSize/2,pos));
+      this.grid.x = clamp(this.cssW,this.grid.w,this.grid.x);
+      this.grid.y = clamp(this.cssH,this.grid.h,this.grid.y);
+      this.reportView();
+      this.invalidate();
+    }
+
+    indexAt(x,y) {
+      const step = this.cellSize+this.gap;
+      const col = Math.min(this.cols-1,Math.max(0,Math.floor((x-this.grid.x)/step)));
+      const row = Math.max(0,Math.floor((y-this.grid.y)/step));
+      return Math.min(this.totalCells-1,row*this.cols+col);
+    }
+
+    reportView() {
+      if (!this.viewport || !this.totalCells) return;
+      const middle = this.indexAt(this.cssW/2,this.cssH/2);
+      this.viewport.pitch = this.pitch;
+      this.viewport.center = {x:(this.cssW/2-this.grid.x)/this.pitch, y:(this.cssH/2-this.grid.y)/this.pitch};
+      this.onView?.(this.viewport.mode,this.cellSize,middle-this.pastCells);
+    }
+
+    pan(dx,dy) {
+      if (!this.totalCells || this.viewport.mode === 'all') return;
+      this.viewport.mode = 'manual';
+      this.grid.x += dx;
+      this.grid.y += dy;
+      this.clampView();
+    }
+
+    zoomAt(x, y, dir) {
+      if (!this.totalCells || !this.pitch || !dir) return;
+      const old = this.pitch;
+      const pitch = Math.min(64,old * (dir>0 ? 1.28 : 1/1.28));
+      if (dir<0 && pitch <= this.fitPitch + 1e-8) {
+        this.showView('all');
+        return;
+      }
+      if (old === pitch) return;
+      // Scale about the exact pointer location, including its fraction of a cell.
+      const left = x - (x-this.grid.x)*pitch/old;
+      const top = y - (y-this.grid.y)*pitch/old;
+      this.viewport.mode = 'manual';
+      this.sizeGrid(pitch);
+      this.grid.x = left;
+      this.grid.y = top;
+      this.clampView();
     }
 
     // ============================================
@@ -589,27 +697,63 @@
     // ============================================
     /** from / to 是 future-relative 索引（freedom_days_bought 区间）· 内部偏移 pastCells 转真实 idx */
     setTheme(theme) {
-      const paper = theme === 'paper';
-      Object.assign(C, paper ? {bg:'#f2ede2',past:'#dfd8cb',tracked:'#d2bc98',unlit:'#cfc8b9',gold:'#b98732',goldBloom:'#7a581f',asset:'#6d91bc',ash:'#b2a18a'} : {bg:'#0a0a12',past:'#16161e',tracked:'#2c2418',unlit:'#2a2a3a',gold:'#ffd166',goldBloom:'#fff4d6',asset:'#9cc3ff',ash:'#5a4030'});
-      for (const key of Object.keys(RGB)) RGB[key] = hexToRgb(C[key]);
-      this.needsRedraw = true;
+      theme = theme === 'paper' ? 'paper' : 'midnight';
+      if (theme === this.theme) return;
+      this.theme = theme;
+      this.colors = theme === 'paper'
+        ? { ...C, bg:'#f2ede2',past:'#e1d7c6',tracked:'#b87956',unlit:'#84909b',gold:'#d69b19',goldBloom:'#624315',asset:'#286bb7',ash:'#b2a18a' }
+        : C;
+      this.rgb = Object.fromEntries(['unlit','gold','goldBloom','ember','ash'].map(key => [key,hexToRgb(this.colors[key])]));
+      this.invalidate();
     }
 
     cancel() {
-      if (this.animationFrame) cancelAnimationFrame(this.animationFrame);
+      if (this.animationFrame != null) cancelAnimationFrame(this.animationFrame);
       this.animationFrame = null;
       this.animations.clear();
+      this.impact = null;
       this.camera = { scale:1, tx:0, ty:0 };
       this.resetCamera();
       this.userZoom = 1;
       const resolve = this.animationResolve;
       this.animationResolve = null;
-      this.needsRedraw = true;
+      this.invalidate();
       if (resolve) resolve();
     }
 
     lightUp(from, to) { return this.animateRange(from, to, true); }
     extinguish(from, to) { return this.animateRange(from, to, false); }
+
+    sound(ignite, volume) {
+      if (!this.audio) return;
+      try {
+        if (ignite) this.audio.ignite(volume);
+        else this.audio.extinguish(volume);
+      } catch (_) { /* audio is optional */ }
+    }
+
+    animateCloseup(ignite) {
+      this.cancel();
+      if (prefersReducedMotion()) return Promise.resolve();
+      const edge = ignite ? this.litCount : this.litCount - 1;
+      const index = this.futureCells > 0
+        ? this.pastCells + Math.max(0, Math.min(this.futureCells - 1, edge)) : null;
+      if (index !== null) this.setCameraToCell(index, Math.max(5, Math.min(15, 44 / this.cellSize)));
+      const start = performance.now();
+      const duration = ignite ? 670 : 820;
+      const approach = 130;
+      let hit = false;
+      return this.animate(now => {
+        const elapsed = now - start;
+        if (!hit && elapsed >= approach) {
+          hit = true;
+          this.impact = { index, ignite, start: now, duration, closeup: true };
+          this.sound(ignite, .24);
+        }
+        if (elapsed >= approach + duration - 80) this.resetCamera();
+        return elapsed >= approach + duration + CAMERA_SETTLE_MS;
+      });
+    }
 
     animateRange(from, to, ignite) {
       this.cancel();
@@ -617,41 +761,73 @@
       if (delta <= 0) return Promise.resolve();
       const target = ignite ? to : from;
       if (prefersReducedMotion()) {
-        this.litCount = target; this._syncLitSegments(); this.needsRedraw = true;
+        this.litCount = target; this._syncLitSegments(); this.invalidate();
         return Promise.resolve();
       }
       const scale = pickScale(delta);
-      const interval = Math.min(intervalFor(delta) * (ignite ? 1 : 1.4), 12000 / Math.max(1, delta - 1));
+      const interval = Math.min(intervalFor(delta) * (ignite ? 1 : 1.2), 960 / Math.max(1, delta - 1));
       const duration = ignite ? IGNITE_MS : EXTINGUISH_MS;
       const vol = audioVolumePer(delta);
-      const audioStep = Math.max(1, Math.ceil(delta / 48));
-      let dispatched = 0, settling = false;
+      const audioStep = Math.max(1, Math.ceil(delta / 10));
+      const approach = 170;
+      const orderAt = offset => (ignite ? from + offset : to - 1 - offset) + this.pastCells;
+      const frame = ignite ? igniteFrame : extinguishFrame;
+      const anim = progress => frame(progress, this.colors, this.rgb);
+      let dispatched = 0, lastSound = -Infinity;
       const started = performance.now();
-      const first = (ignite ? from : to - 1) + this.pastCells;
-      this.setCameraToCell(first, scale);
-      return new Promise(resolve => {
+      this.setCameraToCell(orderAt(0), scale);
+      return this.animate(now => {
+        const elapsed = now - started - approach;
+        const due = Math.min(delta, Math.max(0, Math.floor(elapsed / interval) + 1));
+        if (due > dispatched) {
+          this.litCount = ignite ? from + due : to - due;
+          this._syncLitSegments();
+          this.onProgress?.(this.litCount);
+          const index = orderAt(due - 1);
+          this.setCameraToCell(index, scale);
+          if (lastSound + audioStep < due && (!this.impact || now - this.impact.start >= 115)) {
+            this.sound(ignite, vol);
+            lastSound = due - 1;
+            this.impact = { index, ignite, start: now, duration };
+          }
+          // The base grid already reflects every change in the wave. Only the
+          // most recent cells need individual overlays when many change at once.
+          for (let i = Math.max(dispatched, due - 44); i < due; i++) {
+            this.animations.set(orderAt(i), {
+              t0: started + approach + i * interval,
+              dur: duration,
+              anim,
+            });
+          }
+          dispatched = due;
+        }
+        for (const [index, animation] of this.animations) {
+          if (now - animation.t0 >= animation.dur) this.animations.delete(index);
+        }
+        while (this.animations.size > 44) this.animations.delete(this.animations.keys().next().value);
+        const finishedAt = (delta - 1) * interval + duration;
+        if (elapsed >= finishedAt) this.resetCamera();
+        return elapsed >= finishedAt + CAMERA_SETTLE_MS;
+      });
+    }
+
+    animate(step) {
+      return new Promise((resolve, reject) => {
         this.animationResolve = resolve;
         const tick = now => {
-          if (!this.animationResolve) return;
-          const elapsed = now - started - 600;
-          const due = Math.min(delta, Math.max(0, Math.floor(elapsed / interval) + 1));
-          for (; dispatched < due; dispatched++) {
-            const idx = (ignite ? from + dispatched : to - 1 - dispatched) + this.pastCells;
-            this.animations.set(idx, {type:ignite ? 'ignite' : 'extinguish', t0:started + 600 + dispatched * interval, dur:duration, anim:ignite ? igniteFrame : extinguishFrame});
-            this.setCameraToCell(idx, scale);
-            if (this.audio && dispatched % audioStep === 0) {
-              try { if (ignite) this.audio.ignite(vol); else this.audio.extinguish(vol); } catch (_) { /* audio is optional */ }
-            }
+          if (this.animationResolve !== resolve) return;
+          try {
+            if (step(now)) { this.cancel(); return; }
+          } catch (error) {
+            this.animationResolve = null;
+            this.cancel();
+            reject(error);
+            return;
           }
-          const finishedAt = (delta - 1) * interval + duration;
-          if (elapsed >= finishedAt && !settling) {
-            this.litCount = target; this._syncLitSegments(); this.animations.clear();
-            this.onProgress?.(target); this.resetCamera(); settling = true;
-          }
-          if (elapsed >= finishedAt + CAMERA_SETTLE_MS) { this.cancel(); return; }
-          this.needsRedraw = true;
+          this.invalidate();
           this.animationFrame = requestAnimationFrame(tick);
         };
+        this.invalidate();
         this.animationFrame = requestAnimationFrame(tick);
       });
     }

@@ -1,9 +1,10 @@
 """Validated public data contracts. Invalid backups never partially restore."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
-from typing import Literal
+import re
+from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from .model import cents, iso_date, CATEGORIES, NATURES, MODULES
 
@@ -116,6 +117,65 @@ class TransactionIn(BaseModel):
         return self
 
 
+PhoneId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")]
+
+
+class PhoneMovement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: PhoneId
+    kind: Literal["expense", "income", "refund"]
+    amount_cents: int = Field(strict=True, ge=1, le=9_007_199_254_740_991)
+    original_id: PhoneId | None = None
+    captured_at: int | None = Field(None, strict=True, ge=1, le=253402214399999)
+    capture_mode: Literal["passive", "confirmed", "manual"] | None = None
+    order_hash: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def refund_must_reference_original(self):
+        if (self.kind == "refund") != (self.original_id is not None) or self.original_id == self.id:
+            raise ValueError("退款需要关联原支出")
+        return self
+
+    @model_validator(mode="after")
+    def check_capture(self):
+        if self.capture_mode == "passive" and (not self.captured_at or getattr(self, "source", None) in (None, "manual")):
+            raise ValueError("自动采集必须有渠道和时间")
+        return self
+
+
+class PhoneEntry(PhoneMovement):
+    date: str
+    source: Literal["wechat", "alipay", "bank", "manual"]
+    merchant: str = Field(default="", max_length=80)
+
+    @field_validator("date")
+    @classmethod
+    def valid_date(cls, value):
+        iso_date(value)
+        return value
+
+    @field_validator("merchant")
+    @classmethod
+    def clean_merchant(cls, value):
+        printable = "".join(ch if ch.isprintable() else " " for ch in value).strip()
+        return re.sub(r"\d{6,}", "…", printable)
+
+
+class PhoneReceipt(PhoneMovement):
+    source: Literal["wechat", "alipay", "bank", "manual"] | None = None
+    merchant: str | None = Field(None, max_length=80)
+    occurred_on: str | None = None
+
+    @field_validator("occurred_on")
+    @classmethod
+    def valid_day(cls, value):
+        if value is not None:
+            iso_date(value)
+        return value
+
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class PresetIn(BaseModel):
     category_id: str
     label: str = Field(min_length=1, max_length=40)
@@ -134,3 +194,29 @@ class PresetIn(BaseModel):
         if self.category_id not in CATEGORIES or self.nature not in NATURES:
             raise ValueError("未知主分类或消费性质")
         return self
+
+
+class SnapshotIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    date: str
+    assets: Decimal
+    debt: Decimal
+    available: Decimal
+
+    @field_validator("assets", "debt", "available", mode="before")
+    @classmethod
+    def valid_amount(cls, value):
+        if cents(value) > 1_000_000_000_000_000:
+            raise ValueError("超过单项盘点范围")
+        return value
+
+    @model_validator(mode="after")
+    def check_balance(self):
+        if iso_date(self.date) > datetime.now(timezone(timedelta(hours=8))).date():
+            raise ValueError("盘点日期不能在未来")
+        if self.available > self.assets:
+            raise ValueError("可用资金不得超过总资产")
+        return self
+
+    def as_record(self):
+        return dict(date=self.date, assets=cents(self.assets), debt=cents(self.debt), available=cents(self.available))

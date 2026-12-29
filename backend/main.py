@@ -1,25 +1,32 @@
 """Fortune Light local mainline: loopback API and dependency-free browser UI."""
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+import base64
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
+from contextlib import asynccontextmanager, suppress
 from datetime import date, timedelta
 import json
+import logging
 import mimetypes
+import os
 import sqlite3
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, Field
 
-from .database import db, init_db, backup_database
+from .database import DB_PATH, db, init_db, backup_database
 from .model import VERSION, CATEGORIES, NATURES, cents, compute, feedback, iso_date
-from .schemas import SettingsIn, TransactionIn, PresetIn
-from . import store
-from .analytics import summarize, csv_report, habit_summary
+from .schemas import SettingsIn, TransactionIn, PresetIn, SnapshotIn
+from . import store, management, light_events
+from .phone_sync import read_pairing, start_server
+from .analytics import summarize, csv_report, habit_summary, registration, review
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
@@ -31,7 +38,58 @@ mimetypes.add_type("text/css", ".css")
 @asynccontextmanager
 async def lifespan(app):
     init_db()
-    yield
+    app.state.phone_server = None
+    app.state.phone_sync = {"status": "disabled"}
+    monitor = None
+    if os.environ.get("FORTUNE_PHONE_SYNC_ENABLED", "1") == "1":
+        monitor = asyncio.create_task(monitor_phone_sync(app))
+    try:
+        yield
+    finally:
+        if monitor is not None:
+            monitor.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor
+
+
+def stop_phone_sync(app):
+    phone = app.state.phone_server
+    app.state.phone_server = None
+    if phone is not None:
+        phone.shutdown()
+        phone.server_close()
+
+
+async def monitor_phone_sync(app):
+    current = None
+    try:
+        while True:
+            try:
+                pairing = read_pairing(DB_PATH)
+                if pairing != current:
+                    stop_phone_sync(app)
+                    current = None
+                    if pairing is None:
+                        app.state.phone_sync = {"status": "disabled"}
+                    else:
+                        app.state.phone_server = start_server(pairing, DB_PATH)
+                        app.state.phone_sync = {"status": "listening", "host": pairing.host, "port": pairing.port}
+                    current = pairing
+                elif pairing is None:
+                    app.state.phone_sync = {"status": "disabled"}
+                if pairing and pairing.host == "iroh":
+                    app.state.phone_sync = {"status": "listening" if app.state.phone_server.ready else "unavailable",
+                                            "host": "iroh", "port": 0}
+            except (OSError, ValueError) as exc:
+                stop_phone_sync(app)
+                current = None
+                failure = {"status": "unavailable", "error": str(exc)}
+                if failure != app.state.phone_sync:
+                    logging.getLogger("uvicorn.error").warning("手机同步正在等待恢复：%s", exc)
+                app.state.phone_sync = failure
+            await asyncio.sleep(5)
+    finally:
+        stop_phone_sync(app)
 
 
 app = FastAPI(title="财富自由指南灯", version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -73,11 +131,17 @@ async def database_error(request, exc):
 def current_state(conn):
     s, rows, tags = store.settings(conn), store.transactions(conn), store.presets(conn)
     opening = next((t for t in rows if t["system_kind"] == "opening_balance"), None)
-    return {"version": VERSION, "settings": s, "stats": compute(s, rows),
+    events = light_events.recent(conn)
+    today = date.today()
+    habits = habit_summary(rows, tags, store.meta(conn, "last_weekly_report_seen"), today,
+                           store.registration_archive(conn))
+    stats = compute(s, rows, today)
+    return {"version": VERSION, "settings": s, "stats": stats,
+            "phone_events": events, "latest_phone_event": events[-1] if events else None,
             "transactions": sorted(rows, key=lambda t: (t["occurred_on"], t["id"]), reverse=True)[:50],
             "transaction_count": len(rows), "opening_balance": opening["amount"] if opening else 0,
             "presets": tags, "revision": store.revision(conn),
-            "habits": habit_summary(rows, tags, store.meta(conn, "last_weekly_report_seen")),
+            "habits": habits,
             "categories": CATEGORIES, "natures": NATURES}
 
 
@@ -86,6 +150,109 @@ def get_state():
     with db() as conn:
         conn.execute("BEGIN")
         return current_state(conn)
+
+
+@app.get("/api/light-events")
+async def watch_lights():
+    return StreamingResponse(light_events.changes(), media_type="text/event-stream",
+                             headers={"X-Accel-Buffering": "no"})
+
+
+@app.get("/api/phone-sync/status")
+def phone_sync_status():
+    receiver = app.state.phone_server
+    return {**app.state.phone_sync, "last_success": receiver.last_success if receiver else None}
+
+
+@app.get("/api/management")
+def management_report():
+    with db() as conn:
+        conn.execute("BEGIN")
+        return management.operating_report(conn, app.state.phone_sync["status"])
+
+
+@app.post("/api/management/snapshots")
+def save_snapshot(body: SnapshotIn):
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not store.settings(conn):
+            raise HTTPException(409, "请先建立指南灯")
+        conn.execute(store.SNAPSHOT_SAVE, body.as_record())
+        return {"saved": body.date, "revision": store.revision(conn)}
+
+
+@app.delete("/api/management/snapshots/{day}")
+def delete_snapshot(day: str):
+    with db() as conn:
+        if not conn.execute("DELETE FROM wealth_snapshots WHERE date=?", (day,)).rowcount:
+            raise HTTPException(404, "找不到该日盘点")
+        return {"deleted": day, "revision": store.revision(conn)}
+
+
+class BillFile(BaseModel):
+    source: Literal["wechat", "alipay", "bank"]
+    name: str = Field(min_length=1, max_length=255)
+    content: str = Field(min_length=1)
+
+
+class BillSet(BaseModel):
+    files: list[BillFile] = Field(min_length=1, max_length=12)
+    since: str | None = None
+    until: str | None = None
+
+
+@app.post("/api/management/reconcile")
+def compare_bills(body: BillSet):
+    try:
+        if body.since:
+            iso_date(body.since)
+        if body.until:
+            iso_date(body.until)
+        if body.since and body.until and body.since > body.until:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, "请核对对账起止日期") from None
+    # Only the extension is used on disk. Never resolve a submitted filesystem path.
+    scratch = ROOT / "tmp"
+    scratch.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=scratch, prefix="compare-") as directory:
+        files, names, size = [], {}, 0
+        for index, item in enumerate(body.files, 1):
+            suffix = Path(item.name).suffix.lower()
+            if suffix not in (".csv", ".xlsx", ".pdf"):
+                raise HTTPException(422, "请选择 CSV、XLSX 或 PDF 格式的官方账单")
+            try:
+                data = base64.b64decode(item.content, validate=True)
+            except ValueError:
+                raise HTTPException(422, "无法读取文件，请重新选择") from None
+            size += len(data)
+            if size > 45 * 1024 * 1024:
+                raise HTTPException(413, "账单合计请控制在 45 MiB 以内")
+            path = Path(directory) / f"bill-{index}{suffix}"
+            path.write_bytes(data)
+            if suffix == ".xlsx":
+                try:
+                    with ZipFile(path) as book:
+                        if sum(info.file_size for info in book.infolist()) > 128 * 1024 * 1024:
+                            raise HTTPException(413, "账单解压后过大，请分期导出")
+                except BadZipFile:
+                    raise HTTPException(422, "无法读取 XLSX，请先在本地解压或解密账单") from None
+            names[path.name] = item.name
+            files.append({"source": item.source, "path": path})
+        try:
+            from .reconciliation import reconcile_files
+            with db() as conn:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                result = reconcile_files(conn, files, since=body.since, until=body.until)
+        except ImportError:
+            raise HTTPException(503, "账单解析组件缺失，请安装 backend/requirements-import.txt") from None
+        except (ValueError, BadZipFile, UnicodeError, KeyError):
+            raise HTTPException(422, "账单格式无法识别，请检查渠道、文件类型和日期范围") from None
+        for row in result["rows"] + result["errors"]:
+            if row.get("file") in names:
+                row["file"] = names[row["file"]]
+        return result
 
 
 @app.post("/api/settings")
@@ -133,7 +300,7 @@ def add_transaction(body: TransactionIn):
                 return {"transaction": dict(existing), "replayed": True, **feedback(before, before)}
         tx_id = store.insert_transaction(conn, body.model_dump(mode="json"))
         return {"transaction": dict(conn.execute("SELECT * FROM transactions WHERE id=?", (tx_id,)).fetchone()),
-                "replayed": False, **feedback(before, store.stats(conn))}
+                "replayed": False, **feedback(before, store.stats(conn), movement=body.type)}
 
 
 def editable_transaction(conn, tx_id):
@@ -163,8 +330,13 @@ def edit_transaction(tx_id: int, body: TransactionIn):
 def delete_transaction(tx_id: int):
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        editable_transaction(conn, tx_id)
+        row = editable_transaction(conn, tx_id)
         before = store.stats(conn)
+        event = registration(dict(row))
+        if event:
+            archive = store.registration_archive(conn)
+            archive.setdefault(event[0].isoformat(), event[1])
+            store.save_registration_archive(conn, archive)
         conn.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
         return {"deleted": tx_id, **feedback(before, store.stats(conn), correction=True)}
 
@@ -223,7 +395,10 @@ def analysis_data(conn, period, anchor, category_id="", detail_tag=""):
 @app.get("/api/analysis")
 def get_analysis(period: Literal["week", "month", "year"] = "month", anchor: str = "", category_id: str = "", detail_tag: str = ""):
     with db() as conn:
-        return analysis_data(conn, period, anchor, category_id, detail_tag)[1]
+        conn.execute("BEGIN")
+        rows, report = analysis_data(conn, period, anchor, category_id, detail_tag)
+        report["review"] = review(rows, report, store.settings(conn))
+        return report
 
 
 @app.get("/api/analysis.csv")
@@ -263,7 +438,7 @@ def preview_backup(document: dict):
     clean = checked_backup(document)
     with db() as conn:
         return {"source": clean["source"], "transaction_count": len(clean["transactions"]),
-                "preset_count": len(clean["expense_presets"]), "stats": compute(clean["settings"], clean["transactions"]),
+                "snapshot_count": len(clean["wealth_snapshots"]), "preset_count": len(clean["expense_presets"]), "stats": compute(clean["settings"], clean["transactions"]),
                 "current_count": conn.execute("SELECT count(*) FROM transactions").fetchone()[0],
                 "digest": store.backup_digest(document), "expected_revision": store.revision(conn)}
 

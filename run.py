@@ -20,9 +20,22 @@ def main():
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--reload", action="store_true", help="开发时自动重载")
+    pairing = parser.add_mutually_exclusive_group()
+    pairing.add_argument("--pair-phone", metavar="局域网IPv4", help="生成新的手机配对码，替换旧配对")
+    pairing.add_argument("--pair-remote", action="store_true", help="跨网加密配对并授权精简历史，替换旧配对")
+    pairing.add_argument("--unpair-phone", action="store_true", help="撤销已配对设备的入账权限")
+    parser.add_argument("--pair-window", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--phone-history", action="store_true", help="仅生成配对码时允许该手机读取精简历史和灯阵参数")
+    parser.add_argument("--phone-port", type=int, default=8767, help="仅在配对时指定同步端口")
+    parser.add_argument("--no-phone-sync", action="store_true", help="本次启动暂停手机接收服务")
+    parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("端口须为 1–65535")
+    if args.phone_history and not args.pair_phone:
+        parser.error("--phone-history 只能与 --pair-phone 一起使用")
+    if args.pair_phone and (not 1024 <= args.phone_port <= 65535 or args.phone_port == args.port):
+        parser.error("同步端口须为 1024–65535，且不同于记账网页端口")
     if sys.version_info < (3, 10):
         parser.error("需要 Python 3.10 或更新版本")
     python = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -37,6 +50,26 @@ def main():
     if ready.returncode:
         print("首次启动：安装依赖，需要网络；后续启动可离线使用。", flush=True)
         subprocess.run([str(python), "-m", "pip", "install", "-r", str(ROOT / "backend/requirements.txt")], check=True, env=env)
+    if args.pair_remote:
+        check = "from importlib.metadata import version;assert version('iroh')=='1.2.0' and version('qrcode')=='8.2'"
+        if subprocess.run([str(python), "-c", check], env=env, capture_output=True).returncode:
+            subprocess.run([str(python), "-m", "pip", "install", "-r", str(ROOT / "backend/requirements-remote.txt")],
+                           check=True, env=env)
+        if args.pair_window:
+            return subprocess.call([str(python), "-m", "backend.pair_window"], cwd=ROOT, env=env)
+        return subprocess.call([str(python), "-m", "backend.phone_sync", "--remote"], cwd=ROOT, env=env)
+    if args.pair_phone:
+        available = subprocess.run([str(python), "-c", "import cryptography"], env=env, capture_output=True)
+        if available.returncode:
+            subprocess.run([str(python), "-m", "pip", "install", "-r", str(ROOT / "backend/requirements-phone.txt")],
+                           check=True, env=env)
+        return subprocess.call([str(python), "-m", "backend.phone_sync", args.pair_phone, str(args.phone_port),
+                                *(["--history"] if args.phone_history else [])],
+                               cwd=ROOT, env=env)
+    if args.unpair_phone:
+        return subprocess.call([str(python), "-m", "backend.phone_sync", "--unpair"], cwd=ROOT, env=env)
+    if args.no_phone_sync:
+        env["FORTUNE_PHONE_SYNC_ENABLED"] = "0"
     url = f"http://127.0.0.1:{args.port}"
     with socket.socket() as probe:
         if probe.connect_ex(("127.0.0.1", args.port)) == 0:
@@ -45,8 +78,9 @@ def main():
     command = [str(python), "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(args.port)]
     if args.reload:
         command.append("--reload")
-    child = subprocess.Popen(command, cwd=ROOT, env=env)
-    if not args.no_browser:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if args.background else 0
+    child = subprocess.Popen(command, cwd=ROOT, env=env, creationflags=flags)
+    if not (args.no_browser or args.background):
         def open_when_ready():
             for _ in range(100):
                 if child.poll() is not None:

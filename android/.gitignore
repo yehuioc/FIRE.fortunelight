@@ -1,0 +1,9 @@
+.tools/
+.gradle/
+.gradle-home/
+.kotlin/
+**/build/
+local.properties
+*.jks
+*.keystore
+*.log

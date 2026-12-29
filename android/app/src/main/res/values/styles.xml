@@ -1,0 +1,11 @@
+<resources>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#00796B</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#F3F7F5</item>
+        <item name="android:navigationBarColor">#F3F7F5</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <string name="capture_description">仅在你启用采集后，读取已勾选微信或支付宝的支付结果页，提取金额和商户。不读取密码，不保存页面原文；可随时在应用内停用。</string>
+</resources>
